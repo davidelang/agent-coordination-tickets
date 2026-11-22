@@ -260,10 +260,20 @@ for impl in sh go py; do
   if [ "$(cat "$TMP/$impl-cnw.rc")" = 1 ] && [ ! -s "$TMP/$impl-cnw" ] && grep -q 'CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper' "$TMP/$impl-cnw.err"; then ok "$impl cursor without its watch wrapper fails loudly"; else bad "$impl cursor without its watch wrapper fails loudly"; fi
   mkdir -p "$TMP/cur/.cursor/lib" && printf '#!/bin/sh\n' > "$TMP/cur/.cursor/lib/cursor-channel-watch" && chmod +x "$TMP/cur/.cursor/lib/cursor-channel-watch"
   capture "$TMP/$impl-cur" "$TMP/$impl-cur.err" "$TMP/$impl-cur.rc" sh -c 'cd "$1" && shift && CHANNEL_AGENT=cursor exec "$@"' sh "$TMP/cur" $W "$EX" coder --whatineedtoknow
+  capture "$TMP/$impl-anw" "$TMP/$impl-anw.err" "$TMP/$impl-anw.rc" sh -c 'cd "$1" && shift && env -u GROK_PROMPT_ROOT CHANNEL_AGENT=agy "$@"' sh "$TMP/cur-none" $W "$EX" coder --whatineedtoknow
+  if [ "$(cat "$TMP/$impl-anw.rc")" = 1 ] && [ ! -s "$TMP/$impl-anw" ] && grep -q 'CHANNEL-AGENT: CHANNEL_AGENT=agy needs the watch wrapper' "$TMP/$impl-anw.err"; then ok "$impl agy without its watch wrapper fails loudly"; else bad "$impl agy without its watch wrapper fails loudly"; fi
+  capture "$TMP/$impl-agy" "$TMP/$impl-agy.err" "$TMP/$impl-agy.rc" sh -c 'cd "$1" && shift && env -u GROK_PROMPT_ROOT CHANNEL_AGENT=agy "$@"' sh "$TMP/cur" $W "$EX" coder --whatineedtoknow
+  capture "$TMP/$impl-agy-root" "$TMP/$impl-agy-root.err" "$TMP/$impl-agy-root.rc" sh -c 'cd "$1" && root=$2 && shift 2 && GROK_PROMPT_ROOT="$root" CHANNEL_AGENT=agy exec "$@"' sh "$TMP/cur-none" "$TMP/cur" $W "$EX" coder --whatineedtoknow
 done
 if grep -qx 'you are node coder (agent: cursor)' "$TMP/sh-cur" && grep -qF "Run exactly $TMP/cur/.cursor/lib/cursor-channel-watch " "$TMP/sh-cur" && grep -q 'block_until_ms: 0' "$TMP/sh-cur" && grep -q 'Cursor wakes you only when a background shell finishes' "$TMP/sh-cur" && grep -q 'then start the same wrapper command again before you end the turn' "$TMP/sh-cur" && grep -q 'already gone when you open it' "$TMP/sh-cur" && ! grep -q 'monitor tool' "$TMP/sh-cur"; then ok "cursor header names the wrapper watch"; else bad "cursor header names the wrapper watch"; fi
 same "cursor header shell/go" "$TMP/sh-cur" "$TMP/go-cur"
 same "cursor header shell/py" "$TMP/sh-cur" "$TMP/py-cur"
+if grep -qx 'you are node coder (agent: agy)' "$TMP/sh-agy" && grep -qF "Run exactly $TMP/cur/.cursor/lib/cursor-channel-watch " "$TMP/sh-agy" && grep -q 'run_command with WaitMsBeforeAsync: 500 and IsDaemon: false (never IsDaemon: true)' "$TMP/sh-agy" && grep -q 'Antigravity wakes you reactively when the background task exits' "$TMP/sh-agy" && grep -q 'then start the same wrapper command again before you end the turn' "$TMP/sh-agy" && grep -q 'already gone when you open it' "$TMP/sh-agy" && grep -q 'WaitMsBeforeAsync: 500 to 2000, IsDaemon: false' "$TMP/sh-agy" && ! grep -q 'block_until_ms\|Cursor wakes you\|stop hook\|monitor tool' "$TMP/sh-agy"; then ok "agy header names the run_command wrapper watch"; else bad "agy header names the run_command wrapper watch"; fi
+same "agy header shell/go" "$TMP/sh-agy" "$TMP/go-agy"
+same "agy header shell/py" "$TMP/sh-agy" "$TMP/py-agy"
+same "agy header GROK_PROMPT_ROOT fallback" "$TMP/sh-agy" "$TMP/sh-agy-root"
+same "agy header GROK_PROMPT_ROOT shell/go" "$TMP/sh-agy-root" "$TMP/go-agy-root"
+same "agy header GROK_PROMPT_ROOT shell/py" "$TMP/sh-agy-root" "$TMP/py-agy-root"
 
 # options after positionals, including when POSIXLY_CORRECT is set in the environment
 capture "$TMP/sh-pos" "$TMP/sh-pos.err" "$TMP/sh-pos.rc" env POSIXLY_CORRECT=1 "$ROOT/bin/channel-setup" "$EX" planner --dry-run
@@ -1150,7 +1160,7 @@ ZEOF
 for n in s r q; do "$ROOT/go/channel-setup" "$Z/z.diag" $n >/dev/null; done
 last_line() { tail -n 1 "$1"; }
 # the how-to-act header tells the agent a lost claim is not an error and to resume watching
-for ag in grok cursor; do
+for ag in grok cursor agy; do
   capture "$Z/hdr-$ag" "$Z/hdr-$ag.err" "$Z/hdr-$ag.rc" sh -c 'cd "$1" && shift && exec "$@"' sh "$TMP/cur" env CHANNEL_AGENT=$ag "$ROOT/bin/channel-setup" "$Z/z.diag" q -n --whatineedtoknow
   if grep -q 'claim: if mv or rm of a FILE says No such file, the sender took it back first: you lost the race. Say so in one line (LOST <file>: the sender took it back) and go back to watching for new messages; it is not an error.' "$Z/hdr-$ag" \
     && grep -q 'NOT-RETRACTED <path> (DEST already has it; you lost the race)' "$Z/hdr-$ag" \
@@ -1159,6 +1169,7 @@ for ag in grok cursor; do
     && ! grep -q 'CONSUMED\|OUTCOME\|outcome/\|CHANNEL_SEND_WAIT\|DEST took it' "$Z/hdr-$ag"; then ok "$ag header: claim lost, retract, no inbox checks"; else bad "$ag header: claim lost / retract lines"; fi
 done
 if grep -q 'you lost the race (see claim): say so in one line and start the wrapper again' "$Z/hdr-cursor"; then ok "cursor header: gone file is a lost race"; else bad "cursor header: gone file is a lost race"; fi
+if grep -q 'you lost the race (see claim): say so in one line and start the wrapper again' "$Z/hdr-agy"; then ok "agy header: gone file is a lost race"; else bad "agy header: gone file is a lost race"; fi
 for impl in go sh py; do
   case $impl in
     go) S="$ROOT/go/channel-send"; A="$ROOT/go/channel-arm" ;;
@@ -1332,6 +1343,22 @@ for impl in go sh py; do
     bad "$impl rebind one leftover prints the header: $(head -5 "$RB/$impl-one" "$RB/$impl-one.err")"
   fi
   if ! kill -0 "$pa" 2>/dev/null; then ok "$impl rebind killed the leftover"; else bad "$impl rebind killed the leftover"; kill -9 "$pa" 2>/dev/null || true; fi
+  wait "$pa" 2>/dev/null || true
+
+  # rebind under CHANNEL_AGENT=agy prints the agy header
+  $A "$RB/rb.diag" a > "$RB/$impl-arm-agy" 2>&1 &
+  pa=$!
+  wait_for "$RB/$impl-arm-agy" READY || true
+  (
+    cd "$ROOT"
+    capture "$RB/$impl-agy" "$RB/$impl-agy.err" "$RB/$impl-agy.rc" env CHANNEL_AGENT=agy GROK_PROMPT_ROOT="$TMP/cur" $RBIN
+  )
+  if grep -q '^how to act:' "$RB/$impl-agy" && grep -qx 'you are node a (agent: agy)' "$RB/$impl-agy" && grep -q 'run_command with WaitMsBeforeAsync: 500 and IsDaemon: false' "$RB/$impl-agy" && [ "$(cat "$RB/$impl-agy.rc")" = 0 ]; then
+    ok "$impl rebind under agy prints the agy header"
+  else
+    bad "$impl rebind under agy prints the agy header: $(head -5 "$RB/$impl-agy" "$RB/$impl-agy.err")"
+  fi
+  if ! kill -0 "$pa" 2>/dev/null; then ok "$impl rebind under agy killed the leftover"; else bad "$impl rebind under agy killed the leftover"; kill -9 "$pa" 2>/dev/null || true; fi
   wait "$pa" 2>/dev/null || true
 
   $A "$RB/rb.diag" a > "$RB/$impl-arm-a2" 2>&1 &

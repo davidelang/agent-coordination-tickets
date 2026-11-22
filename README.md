@@ -58,7 +58,7 @@ When the work is done, the coder removes that one inbox file with `rm`.
 
 The send prints `SENT PATH`, then `DELIVERED PATH` (exit 0) once the file is in the coder's inbox, and returns. The sender's part ends there; it does not watch whether the coder has taken it. On a `->` arrow a second send prints `PENDING` and waits until the coder removes the first file; stopping it then prints `ABORTED` (nothing sent). `channel-send ... --retract PATH` takes a message back: `RETRACTED` if the coder had not taken it, `NOT-RETRACTED` if it had. See [bin/README.md](bin/README.md#send-and-retract).
 
-`body.md` has to match the `IMPLEMENT` message block. Lines with `<...>` are filled in. The other lines are copied as written. After a restart, `channel-arm coder --whatineedtoknow` prints the nodes and messages this coder uses, then exits. The same flag works on `channel-setup` and `channel-send`.
+`body.md` has to match the `IMPLEMENT` message block. Lines with `<...>` are filled in. The other lines are copied as written. After a restart, `channel-arm coder --whatineedtoknow` prints the "how to act" header (tailored to `CHANNEL_AGENT`: `grok`, `cursor`, or `agy`) and the nodes and messages this coder uses, then exits. The same flag works on `channel-setup` and `channel-send`.
 
 ## More
 

@@ -993,29 +993,44 @@ func reportEdges(p plan) {
 	}
 }
 
-// agentKind is the one signal for the agent tool: CHANNEL_AGENT, set by the run-cursor-* or
-// run-grok-* launcher. Anything else stops the header; the channel never guesses.
+// agentKind is the one signal for the agent tool: CHANNEL_AGENT, set by the run-agy-*,
+// run-cursor-* or run-grok-* launcher. Anything else stops the header; the channel never guesses.
+// agy reuses cursor's exit-on-message watch wrapper, checking cwd and falling back to GROK_PROMPT_ROOT.
+func isExecFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
+}
+
 func agentKind() (kind, wrapper string) {
 	kind = os.Getenv("CHANNEL_AGENT")
 	switch kind {
 	case "grok":
 		return kind, ""
-	case "cursor":
+	case "cursor", "agy":
 		cwd, err := os.Getwd()
 		if err != nil {
 			die("CHANNEL-AGENT: cannot read the current directory: " + err.Error())
 		}
 		wrapper = filepath.Join(cwd, ".cursor", "lib", "cursor-channel-watch")
-		if info, err := os.Stat(wrapper); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			die("CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper .cursor/lib/cursor-channel-watch in the current directory (run from the repo root); missing or not executable: " + wrapper)
+		if isExecFile(wrapper) {
+			return kind, wrapper
 		}
-		return kind, wrapper
+		if kind == "agy" {
+			if root := os.Getenv("GROK_PROMPT_ROOT"); root != "" {
+				alt := filepath.Join(root, ".cursor", "lib", "cursor-channel-watch")
+				if isExecFile(alt) {
+					return kind, alt
+				}
+			}
+			die("CHANNEL-AGENT: CHANNEL_AGENT=agy needs the watch wrapper .cursor/lib/cursor-channel-watch in the current directory or GROK_PROMPT_ROOT (run from the repo root); missing or not executable: " + wrapper)
+		}
+		die("CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper .cursor/lib/cursor-channel-watch in the current directory (run from the repo root); missing or not executable: " + wrapper)
 	}
 	shown := strconv.Quote(kind)
 	if _, set := os.LookupEnv("CHANNEL_AGENT"); !set {
 		shown = "unset"
 	}
-	die("CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is " + shown + "; it must be cursor or grok, and only the run-cursor-* or run-grok-* launcher sets it. Start this agent with its launcher; the channel does not guess the agent type.")
+	die("CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is " + shown + "; it must be agy, cursor or grok, and only the run-agy-*, run-cursor-* or run-grok-* launcher sets it. Start this agent with its launcher; the channel does not guess the agent type.")
 	return "", ""
 }
 
@@ -1048,6 +1063,13 @@ var actWatch = map[string][]string{
 		"  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run {BIN}/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (cursor killed it), start it again.",
 		"  After a compaction, start it again unless it is still running. The stop hook also reminds you of a waiting FILE.",
 		"  Long commands (channel-ping, a send that may wait PENDING): run each as a background shell (block_until_ms: 0) and read its last line when it finishes.",
+	},
+	"agy": {
+		"  Run exactly {WRAPPER} {PLAN} {NODE} as a background command using run_command with WaitMsBeforeAsync: 500 and IsDaemon: false (never IsDaemon: true). Never poll and never run channel-arm yourself; the wrapper starts it once and it keeps running.",
+		"  Antigravity wakes you reactively when the background task exits, so the wrapper ends as soon as a message is waiting: its last line is FILE <path> (the oldest message in your inbox). Handle that one file, rm it, then start the same wrapper command again before you end the turn; it waits for the next message, or ends at once if one is already waiting. If the file is already gone when you open it, you lost the race (see claim): say so in one line and start the wrapper again.",
+		"  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run {BIN}/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (the task was killed), start it again.",
+		"  After a compaction, start it again unless it is still running.",
+		"  Long commands (channel-ping, a send that may wait PENDING): run each with run_command (WaitMsBeforeAsync: 500 to 2000, IsDaemon: false) so it backgrounds cleanly if it waits and wakes you when it finishes; then read its last line.",
 	},
 }
 

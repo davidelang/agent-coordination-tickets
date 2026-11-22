@@ -593,20 +593,28 @@ def report_edges(plan_path, edges):
 
 
 def agent_kind():
-    """The one signal for the agent tool: CHANNEL_AGENT, set by the run-cursor-* or run-grok-*
-    launcher. Anything else stops the header; the channel never guesses."""
+    """The one signal for the agent tool: CHANNEL_AGENT, set by the run-agy-*, run-cursor-* or
+    run-grok-* launcher. Anything else stops the header; the channel never guesses."""
     kind = os.environ.get("CHANNEL_AGENT")
     if kind == "grok":
         return kind, ""
-    if kind == "cursor":
+    if kind in ("cursor", "agy"):
         wrapper = os.path.join(os.getcwd(), ".cursor", "lib", "cursor-channel-watch")
-        if not (os.path.isfile(wrapper) and os.access(wrapper, os.X_OK)):
-            die("CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper .cursor/lib/cursor-channel-watch "
-                "in the current directory (run from the repo root); missing or not executable: " + wrapper)
-        return kind, wrapper
+        if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK):
+            return kind, wrapper
+        if kind == "agy":
+            root = os.environ.get("GROK_PROMPT_ROOT", "")
+            if root:
+                alt = os.path.join(root, ".cursor", "lib", "cursor-channel-watch")
+                if os.path.isfile(alt) and os.access(alt, os.X_OK):
+                    return kind, alt
+            die("CHANNEL-AGENT: CHANNEL_AGENT=agy needs the watch wrapper .cursor/lib/cursor-channel-watch "
+                "in the current directory or GROK_PROMPT_ROOT (run from the repo root); missing or not executable: " + wrapper)
+        die("CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper .cursor/lib/cursor-channel-watch "
+            "in the current directory (run from the repo root); missing or not executable: " + wrapper)
     shown = "unset" if kind is None else '"' + kind + '"'
-    die("CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is " + shown + "; it must be cursor or grok, and only the "
-        "run-cursor-* or run-grok-* launcher sets it. Start this agent with its launcher; the channel does not "
+    die("CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is " + shown + "; it must be agy, cursor or grok, and only the "
+        "run-agy-*, run-cursor-* or run-grok-* launcher sets it. Start this agent with its launcher; the channel does not "
         "guess the agent type.")
 
 
@@ -639,6 +647,13 @@ ACT_WATCH = {
         '  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run {BIN}/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (cursor killed it), start it again.',
         '  After a compaction, start it again unless it is still running. The stop hook also reminds you of a waiting FILE.',
         "  Long commands (channel-ping, a send that may wait PENDING): run each as a background shell (block_until_ms: 0) and read its last line when it finishes.",
+    ],
+    "agy": [
+        '  Run exactly {WRAPPER} {PLAN} {NODE} as a background command using run_command with WaitMsBeforeAsync: 500 and IsDaemon: false (never IsDaemon: true). Never poll and never run channel-arm yourself; the wrapper starts it once and it keeps running.',
+        "  Antigravity wakes you reactively when the background task exits, so the wrapper ends as soon as a message is waiting: its last line is FILE <path> (the oldest message in your inbox). Handle that one file, rm it, then start the same wrapper command again before you end the turn; it waits for the next message, or ends at once if one is already waiting. If the file is already gone when you open it, you lost the race (see claim): say so in one line and start the wrapper again.",
+        '  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run {BIN}/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (the task was killed), start it again.',
+        '  After a compaction, start it again unless it is still running.',
+        "  Long commands (channel-ping, a send that may wait PENDING): run each with run_command (WaitMsBeforeAsync: 500 to 2000, IsDaemon: false) so it backgrounds cleanly if it waits and wakes you when it finishes; then read its last line.",
     ],
 }
 

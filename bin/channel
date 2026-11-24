@@ -20,14 +20,16 @@ usage: channel [-h] MODE [FILE] [NODE ...] [options]
 
 One inbox directory per agent: set up, arm, send to, ping and check the
 nodes a diag FILE names. With no mode, this prints help and exits.
-Omitted FILE (setup, arm, ping, status) is
-$git-toplevel/sandbox/connect/<git-branch>/config.diag. Send still needs FILE.
+Omitted FILE is the plan remembered for this worktree, or
+$git-toplevel/sandbox/connect/<git-branch>/config.diag when nothing is remembered.
+--whatineedtoknow with no FILE remembers the standard path. An explicit FILE
+is remembered. The agent is not given the path.
 
 modes (the link of the same name, e.g. channel-send, needs no mode flag):
   --setup  [FILE] NODE [-n] [--whatineedtoknow]
   --arm    [FILE] NODE [--whatineedtoknow]
-  --send   FILE NODE DEST VERB [BODYFILE|-|-m TEXT ...] [REF ...] [--timeout SEC]
-  --send   FILE NODE --retract MESSAGE
+  --send   [FILE] NODE DEST VERB [BODYFILE|-|-m TEXT ...] [REF ...] [--timeout SEC]
+  --send   [FILE] NODE --retract MESSAGE
   --ping   [FILE] NODE [--all [--every MIN]] [--timeout SEC]
   --status [FILE]
   --rebind [--pid PID]
@@ -189,13 +191,70 @@ require_default_plan() {
   die "no git repository here; pass the plan file (sandbox/connect/<workspace>/config.diag)"
 }
 
-# Sets PLAN and me from remaining args: 2 = FILE NODE, 1 = default FILE + NODE.
+# This worktree's remembered plan, in the git dir. The agent never sees the path.
+plan_record_file() {
+  rec=$(git -C . rev-parse --git-path channel-plan 2>/dev/null) || return 1
+  [ -n "$rec" ] || return 1
+  case $rec in
+    /*) ;;
+    *) rec=$(pwd)/$rec ;;
+  esac
+  printf '%s\n' "$rec"
+}
+
+# The plan remembered for the worktree at $1, or fail. Does not use the caller's cwd.
+recall_plan_at() {
+  [ -n "$1" ] || return 1
+  rec=$(git -C "$1" rev-parse --git-path channel-plan 2>/dev/null) || return 1
+  [ -n "$rec" ] || return 1
+  case $rec in
+    /*) ;;
+    *) rec=$1/$rec ;;
+  esac
+  [ -f "$rec" ] || return 1
+  line=$(head -n 1 "$rec" | tr -d '\r')
+  [ -n "$line" ] || return 1
+  printf '%s\n' "$line"
+}
+
+remember_plan() {
+  rec=$(plan_record_file) || return 0
+  printf '%s\n' "$(abs_path "$1")" > "$rec.tmp.$$" && mv -f "$rec.tmp.$$" "$rec" || rm -f "$rec.tmp.$$"
+}
+
+# Sets PLAN from the record, or the standard path.
+recall_or_default() {
+  rec=$(plan_record_file) || rec=
+  if [ -n "$rec" ] && [ -f "$rec" ]; then
+    PLAN=$(head -n 1 "$rec" | tr -d '\r')
+    [ -n "$PLAN" ] && return 0
+  fi
+  require_default_plan
+}
+
+# A plan-file argument. A node name has no slash and does not end in .diag.
+is_plan_arg() {
+  case $1 in
+    */*|*.diag) return 0 ;;
+  esac
+  return 1
+}
+
+# Sets PLAN and me. 2 args = FILE NODE (remembered). 1 arg = remembered plan, or the
+# standard path. With --whatineedtoknow and no FILE, the standard path is remembered.
 take_plan_node() {
   _u=$1
   shift
   case $# in
-    2) PLAN=$1; me=$2 ;;
-    1) require_default_plan; me=$1 ;;
+    2) PLAN=$1; me=$2; remember_plan "$PLAN" ;;
+    1) me=$1
+       if [ "$what" -eq 1 ]; then
+         require_default_plan
+         remember_plan "$PLAN"
+       else
+         recall_or_default
+       fi
+       ;;
     *) die "usage: $invoked $_u" ;;
   esac
 }
@@ -642,107 +701,15 @@ report_edges() {
   say "dry-run"
 }
 
-# agent_kind sets kind (and wrapper for cursor/agy) from the one signal for the agent tool:
-# CHANNEL_AGENT, set by the run-agy-*, run-cursor-* or run-grok-* launcher. Anything else stops the header.
-agent_kind() {
-  wrapper=
-  if [ "${CHANNEL_AGENT+set}" != set ]; then
-    die "CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is unset; it must be agy, cursor or grok, and only the run-agy-*, run-cursor-* or run-grok-* launcher sets it. Start this agent with its launcher; the channel does not guess the agent type."
-  fi
-  kind=$CHANNEL_AGENT
-  case $kind in
-    grok) ;;
-    cursor)
-      wrapper=$(pwd)/.cursor/lib/cursor-channel-watch
-      [ -f "$wrapper" ] && [ -x "$wrapper" ] \
-        || die "CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper .cursor/lib/cursor-channel-watch in the current directory (run from the repo root); missing or not executable: $wrapper"
-      ;;
-    agy)
-      wrapper=$(pwd)/.cursor/lib/cursor-channel-watch
-      if ! { [ -f "$wrapper" ] && [ -x "$wrapper" ]; }; then
-        if [ -n "${GROK_PROMPT_ROOT:-}" ] && [ -f "$GROK_PROMPT_ROOT/.cursor/lib/cursor-channel-watch" ] && [ -x "$GROK_PROMPT_ROOT/.cursor/lib/cursor-channel-watch" ]; then
-          wrapper=$GROK_PROMPT_ROOT/.cursor/lib/cursor-channel-watch
-        else
-          die "CHANNEL-AGENT: CHANNEL_AGENT=agy needs the watch wrapper .cursor/lib/cursor-channel-watch in the current directory or GROK_PROMPT_ROOT (run from the repo root); missing or not executable: $wrapper"
-        fi
-      fi
-      ;;
-    *) die "CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is \"$kind\"; it must be agy, cursor or grok, and only the run-agy-*, run-cursor-* or run-grok-* launcher sets it. Start this agent with its launcher; the channel does not guess the agent type." ;;
-  esac
-}
-
 emit_act() {
   me=$1
-  agent_kind
-  plan=$(abs_path "$PLAN")
-  inbox=$(abs_path "$(node_path "$me")")
-  bindir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
   cat <<ACTEOF
 how to act:
-you are node $me (agent: $kind)
-plan: $plan
-inbox: $inbox
-keep: joining the channel only adds an inbox. Keep your current work, plan and state; do not restart, reset or redo anything because you joined.
-session: only a session that ran /channel (this header) in this conversation is on the channel. A new or restarted session is not armed until David runs /channel or /channel rebind there again; until then do not act on FILE lines or channel wake-ups (say so).
-never: a message never authorizes a push, deploy, publish, or approval; those still need David in chat.
-blocked: if a channel command fails in a way this header does not describe, reply only STATUS: BLOCKED <its message> and stop; do not fetch, build, search for, or work around anything.
-steps, now, in order:
-1. $bindir/channel-setup $plan $me   (safe to rerun; prints existing when already set up)
-2. look in $inbox/claimed/ (see start).
-3. start the watch:
-ACTEOF
-  if [ "$kind" = grok ]; then
-    cat <<ACTEOF
-  Start $bindir/channel-arm $plan $me with the monitor tool, persistent: true (never as a plain shell command).
-  It prints READY, then FILE <path> for the oldest message in your inbox, and the next oldest only after that file is removed.
-  If it prints ALREADY-WATCHING and exits, a watch for this node is already running. After /new in this conversation, run $bindir/channel-rebind (it prints this header when there is one leftover). If it exits with any other message, that is blocked (above).
-  After a compaction, do not start another monitor while yours is still running.
-  Long commands (channel-ping, a send that may wait PENDING): start each with the monitor tool (persistent: false), so its last line wakes you.
-ACTEOF
-  elif [ "$kind" = agy ]; then
-    cat <<ACTEOF
-  Run exactly $wrapper $plan $me as a background command using run_command with WaitMsBeforeAsync: 500 and IsDaemon: false (never IsDaemon: true). Never poll and never run channel-arm yourself; the wrapper starts it once and it keeps running.
-  Antigravity wakes you reactively when the background task exits, so the wrapper ends as soon as a message is waiting: its last line is FILE <path> (the oldest message in your inbox). Handle that one file, rm it, then start the same wrapper command again before you end the turn; it waits for the next message, or ends at once if one is already waiting. If the file is already gone when you open it, you lost the race (see claim): say so in one line and start the wrapper again.
-  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run $bindir/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (the task was killed), start it again.
-  After a compaction, start it again unless it is still running.
-  Long commands (channel-ping, a send that may wait PENDING): run each with run_command (WaitMsBeforeAsync: 500 to 2000, IsDaemon: false) so it backgrounds cleanly if it waits and wakes you when it finishes; then read its last line.
-ACTEOF
-  else
-    cat <<ACTEOF
-  Run exactly $wrapper $plan $me as a background shell (block_until_ms: 0). Never run channel-arm yourself; the wrapper starts it once and it keeps running.
-  Cursor wakes you only when a background shell finishes, so the wrapper ends as soon as a message is waiting: its last line is FILE <path> (the oldest message in your inbox). Handle that one file, rm it, then start the same wrapper command again before you end the turn; it waits for the next message, or ends at once if one is already waiting. If the file is already gone when you open it, you lost the race (see claim): say so in one line and start the wrapper again.
-  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run $bindir/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (cursor killed it), start it again.
-  After a compaction, start it again unless it is still running. The stop hook also reminds you of a waiting FILE.
-  Long commands (channel-ping, a send that may wait PENDING): run each as a background shell (block_until_ms: 0) and read its last line when it finishes.
-ACTEOF
-  fi
-  cat <<ACTEOF
-4. each FILE <path> is one message: handle the oldest (see read, claim, ping, send), rm it when done, then end the turn.
-ping: a PING is an ordinary message. It wakes you as FILE and nothing answers it for you, so your PONG is the proof that you were woken. Answer it at once, before other work:
-  $bindir/channel-send $plan $me <FROM> PONG -m 'NONCE: <the PING's NONCE value>'   (plus the lines of the plan's PONG message block, if it has one), then rm the PING.
-  With no arrow back to <FROM> you cannot send a PONG: say in one line that you got a PING from <FROM>, rm it, and go back to watching.
-  If the PING has SCOPE: all and RUN: <id>, then also start $bindir/channel-ping --run <id> $plan $me in the background (see step 3) and report any TIMEOUT line it prints; it does nothing if this node already handled that run or ran a check-all in the last 30 minutes.
-  A PONG for your own channel-ping is taken by the watch and never shown. To check a link yourself, run channel-ping (see tools); channel-send ... DEST PING is the same check for that one DEST, so start either in the background (see step 3). channel-send refuses a PONG that does not answer a PING from DEST still in your inbox, so send the PONG before you rm the PING.
-start: before new messages, look in $inbox/claimed/ (channel-setup creates it, mode 2775). Those are messages you already started and may have partly done. Check whether your reply was already sent before redoing anything. Nothing reclaims a claim by age; report claims you cannot finish.
-read: a message file has FROM, TO, SEQ, VERB and REFS (zero or more files, paths relative to the plan directory, or - none), then a --- line, then the body.
-  Handle the oldest FILE first, one file at a time. You may move it into $inbox/claimed/ while you work (the watch ignores subfolders and shows the next file); optionally write claimed/<file>.owner saying who has it.
-claim: if mv or rm of a FILE says No such file, the sender took it back first: you lost the race. Say so in one line (LOST <file>: the sender took it back) and go back to watching for new messages; it is not an error.
-send: after channel-send prints DELIVERED <path> (exit 0), go straight back to your inbox watch; do not wait for, look for, or check a reply, DEST's inbox or its claimed/.
-  $bindir/channel-send $plan $me DEST VERB BODYFILE [REF ...]
-  or:  $bindir/channel-send $plan $me DEST VERB -m 'TEXT' [-m 'TEXT' ...] [REF ...]   (each -m is one block of lines; blocks are joined by a blank line)
-  or:  $bindir/channel-send $plan $me DEST VERB - [REF ...]   (- or no BODYFILE reads the body from stdin)
-  DEST must be a node you have an arrow to and VERB must be one your duties list for that arrow (see duties). PING and PONG are built in on every arrow; their body is NONCE: <value>, or what the plan's PING/PONG message block asks for (the tools fill only NONCE, SCOPE and RUN there; any other <...> line makes them fail with CHANNEL-CONTROL-BODY).
-  Body: copy every line without <...> exactly. For a line with <...>, keep the text before < and replace <...> with a real value.
-  Lines are compared after trimming spaces; blank lines are ignored and extra lines are allowed.
-  REF files are optional and a message may carry several; each is copied into refs/ and listed under REFS.
-  At a -> end (one message in flight) the send first waits until DEST removes your previous message there (it prints PENDING <path>); at a -< end (crow's foot) it sends at once. PING and PONG never wait.
-  DELIVERED <path> means the message is in DEST's inbox, and that ends your part; channel-status is not for checking your sends. A failed send exits non-zero with its reason; that is the only send result you act on. Any answer comes later as a message in your own inbox (FILE).
-  Start a send that may wait (PENDING) in the background (see step 3) and keep handling your inbox, so two nodes that wait on each other cannot deadlock.
-  take back: $bindir/channel-send $plan $me --retract <path from SENT>. It is one rename, so exactly one of you and DEST gets the file: RETRACTED <path> -> <where> (DEST never got it) or NOT-RETRACTED <path> (DEST already has it; you lost the race). Both exit 0: report which, and carry on. Stopping a send while it is PENDING prints ABORTED; nothing was sent.
-done: rm the FILE when you have finished it (from claimed/ only after your reply is sent). Removing it is the acknowledgement.
-tools: $bindir/channel-ping $plan $me sends a PING on each of your arrows. Where DEST has an arrow back to you it waits only for DEST's PONG in your own inbox; if none comes it prints TIMEOUT <DEST> (... the <DEST> agent was not woken or did not answer) and exits 1. Where DEST has no arrow back it prints NO-RETURN <DEST> (the PING is delivered; no PONG is possible). Run it in the background (see step 3) so you can still answer PINGs; with --all every node it reaches passes the check on.
-  $bindir/channel-status $plan shows each inbox's message count, oldest age, and claimed files; it is for David or for diagnosing a stuck node, not for checking your sends.
-after a compaction, run $bindir/channel-arm $plan $me --whatineedtoknow again and follow it (do not start a second watch), then check claimed/ (see start).
+node $me
+1. Run: channel-arm $me
+2. FILE <path>: read it, do the verb, rm the file, stop.
+3. Send: channel-send $me DEST VERB BODYFILE
+   DELIVERED means the file is in DEST's inbox. Stop. Do not wait for a reply.
 duties (from the plan; PING and PONG are allowed on every arrow as well):
 ACTEOF
   parsed | awk -F '\t' -v me="$me" '
@@ -768,6 +735,7 @@ abs_path() {
 }
 
 emit_what() {
+  remember_plan "$PLAN"
   emit_act "$1"
   parsed | awk -F '\t' -v me="$1" '
 function sort_into(src, dst,    n, i, j, tmp, k) {
@@ -783,13 +751,13 @@ $1=="M" { cur = $2; next }
 $1=="D" { desc[cur] = (cur in desc && desc[cur] != "" ? desc[cur] "\n" : "") substr($0, 3); next }
 $1=="B" { body[cur] = body[cur] substr($0, 3) "\n"; next }
 END {
-  print "node " me " " path[me]
+  print "node " me
   for (i = 1; i <= ec; i++) if (es[i] == me || ed[i] == me) {
     if (es[i] != me) other[es[i]] = 1
     if (ed[i] != me) other[ed[i]] = 1
   }
   n = sort_into(other, names)
-  for (i = 1; i <= n; i++) print "node " names[i] " " path[names[i]]
+  for (i = 1; i <= n; i++) print "node " names[i]
   used_n = 0
   for (i = 1; i <= ec; i++) if (es[i] == me || ed[i] == me) {
     print es[i] " " (emode[i] == "queue" ? "-<" : "->") " " ed[i]
@@ -1220,7 +1188,6 @@ take_rebind() {
   PLAN=$rplan
   parse_plan "$PLAN"
   require_me "$rnode"
-  agent_kind
   kill_arm_tree "$rpid"
   [ -d "/proc/$rpid" ] && die "channel-rebind: pid $rpid still running after kill"
   log_event rebind result ok node "$rnode" plan "$rplan" pid "$rpid"
@@ -1242,8 +1209,13 @@ cmd_rebind() {
     plan=${line%%"$TAB"*}
     node=${line#*"$TAB"}
     if [ -z "$plan" ]; then
-      plan=$(try_default_plan_at "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)") || continue
-      [ -n "$plan" ] || continue
+      # Same resolution a pathless arm used: the remembered plan, else the standard path.
+      cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+      plan=$(recall_plan_at "$cwd") || plan=
+      if [ -z "$plan" ]; then
+        plan=$(try_default_plan_at "$cwd") || continue
+        [ -n "$plan" ] || continue
+      fi
     fi
     rebind_matches "$pid" "$plan" || continue
     g=$(grok_ancestor "$pid")
@@ -1539,24 +1511,59 @@ cmd_send() {
     die "--dry-run is only for channel-setup"
   fi
   if [ "$what" -eq 1 ]; then
-    [ $# -eq 2 ] || die "usage: $invoked FILE NODE --whatineedtoknow"
-    PLAN=$1
+    _u="usage: $invoked [FILE] NODE --whatineedtoknow"
+    [ "$nmsg" -eq 0 ] && [ -z "$retract_arg" ] && [ "$timeout_given" -eq 0 ] || die "$_u"
+    if [ $# -ge 1 ] && is_plan_arg "$1"; then
+      [ $# -eq 2 ] || die "$_u"
+      PLAN=$1
+      me=$2
+      remember_plan "$PLAN"
+    elif [ $# -eq 1 ]; then
+      me=$1
+      require_default_plan
+      remember_plan "$PLAN"
+    else
+      die "$_u"
+    fi
     [ -f "$PLAN" ] || die "no plan file $PLAN"
     parse_plan "$PLAN"
-    require_me "$2"
-    emit_what "$2"
+    require_me "$me"
+    emit_what "$me"
     return 0
   fi
   if [ -n "$retract_arg" ]; then
-    [ $# -eq 2 ] && [ "$nmsg" -eq 0 ] && [ "$timeout_given" -eq 0 ] || die "usage: $invoked FILE NODE --retract MESSAGE"
-    cmd_retract "$1" "$2" "$retract_arg"
+    _u="usage: $invoked [FILE] NODE --retract MESSAGE"
+    [ "$nmsg" -eq 0 ] && [ "$timeout_given" -eq 0 ] || die "$_u"
+    if [ $# -ge 1 ] && is_plan_arg "$1"; then
+      [ $# -eq 2 ] || die "$_u"
+      PLAN=$1
+      me=$2
+      remember_plan "$PLAN"
+    elif [ $# -eq 1 ]; then
+      me=$1
+      recall_or_default
+    else
+      die "$_u"
+    fi
+    cmd_retract "$PLAN" "$me" "$retract_arg"
   fi
-  [ $# -ge 4 ] || die "usage: $invoked FILE NODE RECIPIENT VERB [BODYFILE|-|-m TEXT...] [REF ...]"
-  PLAN=$1
-  me=$2
-  recipient=$3
-  verb=$4
-  shift 4
+  _u="usage: $invoked [FILE] NODE RECIPIENT VERB [BODYFILE|-|-m TEXT...] [REF ...]"
+  if [ $# -ge 1 ] && is_plan_arg "$1"; then
+    [ $# -ge 4 ] || die "$_u"
+    PLAN=$1
+    me=$2
+    recipient=$3
+    verb=$4
+    remember_plan "$PLAN"
+    shift 4
+  else
+    [ $# -ge 3 ] || die "$_u"
+    recall_or_default
+    me=$1
+    recipient=$2
+    verb=$3
+    shift 3
+  fi
   [ -f "$PLAN" ] || die "no plan file $PLAN"
   parse_plan "$PLAN"
   require_me "$me"
@@ -1910,8 +1917,8 @@ cmd_ping() {
 cmd_status() {
   [ "$dry" -eq 0 ] && [ "$what" -eq 0 ] || die "usage: $invoked [FILE]"
   case $# in
-    1) PLAN=$1 ;;
-    0) require_default_plan ;;
+    1) PLAN=$1; remember_plan "$PLAN" ;;
+    0) recall_or_default ;;
     *) die "usage: $invoked [FILE]" ;;
   esac
   [ -f "$PLAN" ] || die "no plan file $PLAN"

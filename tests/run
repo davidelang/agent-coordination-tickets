@@ -23,6 +23,14 @@ fail=0
 
 cleanup() {
   pkill -9 -f "$TMP/" 2>/dev/null || true
+  # whatineedtoknow and rebind from this checkout write .git/channel-plan. Put the invoker's file back.
+  if [ -n "${INVOKER_PLAN:-}" ]; then
+    if [ "${INVOKER_HAD:-0}" = 1 ] && [ -f "$TMP/invoker-channel-plan" ]; then
+      cp -a "$TMP/invoker-channel-plan" "$INVOKER_PLAN" || true
+    else
+      rm -f "$INVOKER_PLAN" || true
+    fi
+  fi
   if [ -f "$PIDS" ]; then
     while read -r p; do
       kill "$p" 2>/dev/null || true
@@ -34,6 +42,28 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
+
+# Remembered-plan file for the worktree at $1 (absolute).
+git_plan_record() {
+  rec=$(git -C "$1" rev-parse --git-path channel-plan 2>/dev/null) || return 1
+  case $rec in
+    /*) printf '%s\n' "$rec" ;;
+    *) printf '%s\n' "$1/$rec" ;;
+  esac
+}
+
+INVOKER_PLAN=
+INVOKER_HAD=0
+if rec=$(git rev-parse --git-path channel-plan 2>/dev/null); then
+  case $rec in
+    /*) INVOKER_PLAN=$rec ;;
+    *) INVOKER_PLAN=$(pwd)/$rec ;;
+  esac
+  if [ -f "$INVOKER_PLAN" ]; then
+    cp -a "$INVOKER_PLAN" "$TMP/invoker-channel-plan"
+    INVOKER_HAD=1
+  fi
+fi
 
 ok() { pass=$((pass + 1)); printf 'ok  %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1" >&2; }
@@ -204,7 +234,7 @@ expect_rc "arm usage exit" 1 "$TMP/sh-armu.rc"
 capture "$TMP/sh-use2" "$TMP/sh-use2.err" "$TMP/sh-use2.rc" "$SH" --send
 capture "$TMP/go-use2" "$TMP/go-use2.err" "$TMP/go-use2.rc" "$GO" --send
 same "send usage via flag" "$TMP/sh-use2.err" "$TMP/go-use2.err"
-expect_text "send usage text" "$TMP/sh-use2.err" "usage: channel --send FILE NODE RECIPIENT VERB [BODYFILE|-|-m TEXT...] [REF ...]"
+expect_text "send usage text" "$TMP/sh-use2.err" "usage: channel --send [FILE] NODE RECIPIENT VERB [BODYFILE|-|-m TEXT...] [REF ...]"
 
 capture "$TMP/sh-badopt" "$TMP/sh-badopt.err" "$TMP/sh-badopt.rc" "$SH" --nope
 capture "$TMP/go-badopt" "$TMP/go-badopt.err" "$TMP/go-badopt.rc" "$GO" --nope
@@ -216,7 +246,7 @@ if grep -F -q -- 'nope' "$TMP/sh-badopt.err"; then ok "shell unknown option name
 for impl in sh go; do
   if [ "$(wc -l < "$TMP/$impl-badopt.err")" -eq 2 ] && grep -q '^usage: channel ' "$TMP/$impl-badopt.err" && [ ! -s "$TMP/$impl-badopt" ]; then ok "$impl unknown option: one error plus the usage line"; else bad "$impl unknown option: one error plus the usage line"; fi
 done
-if [ "$(wc -l < "$TMP/sh-help")" -le 30 ] && head -1 "$TMP/sh-help" | grep -q '^usage: channel ' && grep -q -- '--whatineedtoknow' "$TMP/sh-help" && grep -q 'bin/README.md' "$TMP/sh-help"; then ok "help is short and points to bin/README.md"; else bad "help is short and points to bin/README.md"; fi
+if [ "$(wc -l < "$TMP/sh-help")" -le 36 ] && head -1 "$TMP/sh-help" | grep -q '^usage: channel ' && grep -q -- '--whatineedtoknow' "$TMP/sh-help" && grep -q 'bin/README.md' "$TMP/sh-help"; then ok "help is short and points to bin/README.md"; else bad "help is short and points to bin/README.md"; fi
 
 capture "$TMP/sh-eq" "$TMP/sh-eq.err" "$TMP/sh-eq.rc" "$SH" --dry-run=1
 capture "$TMP/go-eq" "$TMP/go-eq.err" "$TMP/go-eq.rc" "$GO" --dry-run=1
@@ -246,34 +276,30 @@ expect_rc "what exits" 0 "$TMP/sh-w.rc"
 capture "$TMP/sh-same" "$TMP/sh-same.err" "$TMP/sh-same.rc" "$ROOT/bin/channel-arm" --arm "$EX" coder --whatineedtoknow
 same "named command plus its own flag" "$TMP/py-w" "$TMP/sh-same"
 
-# The agent tool comes only from CHANNEL_AGENT (set by the run-* launchers); no guessing.
-if grep -qx 'you are node coder (agent: grok)' "$TMP/sh-w" && grep -q 'with the monitor tool, persistent: true' "$TMP/sh-w" && ! grep -q 'cursor-channel-watch' "$TMP/sh-w"; then ok "grok header names the monitor watch"; else bad "grok header names the monitor watch"; fi
-if grep -q '^  receive from planner (one in flight: ' "$TMP/sh-w" && grep -q '^  send to planner ' "$TMP/sh-w"; then ok "header lists duties per direction"; else bad "header lists duties per direction: $(grep -A4 '^duties' "$TMP/sh-w")"; fi
+# The header is the same for every agent. It names commands, not the plan, an inbox, or the tool.
+if grep -qx 'node coder' "$TMP/sh-w" \
+  && grep -qx '1. Run: channel-arm coder' "$TMP/sh-w" \
+  && grep -qx '3. Send: channel-send coder DEST VERB BODYFILE' "$TMP/sh-w" \
+  && grep -qx "   DELIVERED means the file is in DEST's inbox. Stop. Do not wait for a reply." "$TMP/sh-w" \
+  && grep -q '^  receive from planner (one in flight: ' "$TMP/sh-w" \
+  && grep -q '^  send to planner ' "$TMP/sh-w" \
+  && ! grep -qF "$EX" "$TMP/sh-w" \
+  && ! grep -q '/channel/connect' "$TMP/sh-w" \
+  && ! grep -q 'agent:' "$TMP/sh-w" \
+  && ! grep -q 'cursor-channel-watch' "$TMP/sh-w"; then
+  ok "header is short and has no plan path"
+else
+  bad "header is short and has no plan path: $(head -12 "$TMP/sh-w")"
+fi
 for impl in sh go py; do
   case $impl in sh) W="$SH --arm" ;; go) W="$GO --arm" ;; py) W="python3 $PY arm" ;; esac
   capture "$TMP/$impl-nag" "$TMP/$impl-nag.err" "$TMP/$impl-nag.rc" env -u CHANNEL_AGENT $W "$EX" coder --whatineedtoknow
-  if [ "$(cat "$TMP/$impl-nag.rc")" = 1 ] && [ ! -s "$TMP/$impl-nag" ] && grep -q 'CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is unset' "$TMP/$impl-nag.err"; then ok "$impl no CHANNEL_AGENT fails loudly"; else bad "$impl no CHANNEL_AGENT fails loudly"; fi
-  capture "$TMP/$impl-bag" "$TMP/$impl-bag.err" "$TMP/$impl-bag.rc" env CHANNEL_AGENT=claude $W "$EX" coder --whatineedtoknow
-  if [ "$(cat "$TMP/$impl-bag.rc")" = 1 ] && [ ! -s "$TMP/$impl-bag" ] && grep -q 'CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is "claude"' "$TMP/$impl-bag.err"; then ok "$impl unknown CHANNEL_AGENT fails loudly"; else bad "$impl unknown CHANNEL_AGENT fails loudly"; fi
-  mkdir -p "$TMP/cur-none"
-  capture "$TMP/$impl-cnw" "$TMP/$impl-cnw.err" "$TMP/$impl-cnw.rc" sh -c 'cd "$1" && shift && CHANNEL_AGENT=cursor exec "$@"' sh "$TMP/cur-none" $W "$EX" coder --whatineedtoknow
-  if [ "$(cat "$TMP/$impl-cnw.rc")" = 1 ] && [ ! -s "$TMP/$impl-cnw" ] && grep -q 'CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper' "$TMP/$impl-cnw.err"; then ok "$impl cursor without its watch wrapper fails loudly"; else bad "$impl cursor without its watch wrapper fails loudly"; fi
-  mkdir -p "$TMP/cur/.cursor/lib" && printf '#!/bin/sh\n' > "$TMP/cur/.cursor/lib/cursor-channel-watch" && chmod +x "$TMP/cur/.cursor/lib/cursor-channel-watch"
-  capture "$TMP/$impl-cur" "$TMP/$impl-cur.err" "$TMP/$impl-cur.rc" sh -c 'cd "$1" && shift && CHANNEL_AGENT=cursor exec "$@"' sh "$TMP/cur" $W "$EX" coder --whatineedtoknow
-  capture "$TMP/$impl-anw" "$TMP/$impl-anw.err" "$TMP/$impl-anw.rc" sh -c 'cd "$1" && shift && env -u GROK_PROMPT_ROOT CHANNEL_AGENT=agy "$@"' sh "$TMP/cur-none" $W "$EX" coder --whatineedtoknow
-  if [ "$(cat "$TMP/$impl-anw.rc")" = 1 ] && [ ! -s "$TMP/$impl-anw" ] && grep -q 'CHANNEL-AGENT: CHANNEL_AGENT=agy needs the watch wrapper' "$TMP/$impl-anw.err"; then ok "$impl agy without its watch wrapper fails loudly"; else bad "$impl agy without its watch wrapper fails loudly"; fi
-  capture "$TMP/$impl-agy" "$TMP/$impl-agy.err" "$TMP/$impl-agy.rc" sh -c 'cd "$1" && shift && env -u GROK_PROMPT_ROOT CHANNEL_AGENT=agy "$@"' sh "$TMP/cur" $W "$EX" coder --whatineedtoknow
-  capture "$TMP/$impl-agy-root" "$TMP/$impl-agy-root.err" "$TMP/$impl-agy-root.rc" sh -c 'cd "$1" && root=$2 && shift 2 && GROK_PROMPT_ROOT="$root" CHANNEL_AGENT=agy exec "$@"' sh "$TMP/cur-none" "$TMP/cur" $W "$EX" coder --whatineedtoknow
+  if [ "$(cat "$TMP/$impl-nag.rc")" = 0 ] && diff -q "$TMP/sh-w" "$TMP/$impl-nag" >/dev/null; then ok "$impl header with CHANNEL_AGENT unset"; else bad "$impl header with CHANNEL_AGENT unset (rc=$(cat "$TMP/$impl-nag.rc")): $(head -8 "$TMP/$impl-nag" "$TMP/$impl-nag.err")"; fi
+  for ag in claude cursor agy; do
+    capture "$TMP/$impl-$ag" "$TMP/$impl-$ag.err" "$TMP/$impl-$ag.rc" env CHANNEL_AGENT=$ag $W "$EX" coder --whatineedtoknow
+    if [ "$(cat "$TMP/$impl-$ag.rc")" = 0 ] && diff -q "$TMP/sh-w" "$TMP/$impl-$ag" >/dev/null; then ok "$impl header ignores CHANNEL_AGENT=$ag"; else bad "$impl header ignores CHANNEL_AGENT=$ag (rc=$(cat "$TMP/$impl-$ag.rc"))"; fi
+  done
 done
-if grep -qx 'you are node coder (agent: cursor)' "$TMP/sh-cur" && grep -qF "Run exactly $TMP/cur/.cursor/lib/cursor-channel-watch " "$TMP/sh-cur" && grep -q 'block_until_ms: 0' "$TMP/sh-cur" && grep -q 'Cursor wakes you only when a background shell finishes' "$TMP/sh-cur" && grep -q 'then start the same wrapper command again before you end the turn' "$TMP/sh-cur" && grep -q 'already gone when you open it' "$TMP/sh-cur" && ! grep -q 'monitor tool' "$TMP/sh-cur"; then ok "cursor header names the wrapper watch"; else bad "cursor header names the wrapper watch"; fi
-same "cursor header shell/go" "$TMP/sh-cur" "$TMP/go-cur"
-same "cursor header shell/py" "$TMP/sh-cur" "$TMP/py-cur"
-if grep -qx 'you are node coder (agent: agy)' "$TMP/sh-agy" && grep -qF "Run exactly $TMP/cur/.cursor/lib/cursor-channel-watch " "$TMP/sh-agy" && grep -q 'run_command with WaitMsBeforeAsync: 500 and IsDaemon: false (never IsDaemon: true)' "$TMP/sh-agy" && grep -q 'Antigravity wakes you reactively when the background task exits' "$TMP/sh-agy" && grep -q 'then start the same wrapper command again before you end the turn' "$TMP/sh-agy" && grep -q 'already gone when you open it' "$TMP/sh-agy" && grep -q 'WaitMsBeforeAsync: 500 to 2000, IsDaemon: false' "$TMP/sh-agy" && ! grep -q 'block_until_ms\|Cursor wakes you\|stop hook\|monitor tool' "$TMP/sh-agy"; then ok "agy header names the run_command wrapper watch"; else bad "agy header names the run_command wrapper watch"; fi
-same "agy header shell/go" "$TMP/sh-agy" "$TMP/go-agy"
-same "agy header shell/py" "$TMP/sh-agy" "$TMP/py-agy"
-same "agy header GROK_PROMPT_ROOT fallback" "$TMP/sh-agy" "$TMP/sh-agy-root"
-same "agy header GROK_PROMPT_ROOT shell/go" "$TMP/sh-agy-root" "$TMP/go-agy-root"
-same "agy header GROK_PROMPT_ROOT shell/py" "$TMP/sh-agy-root" "$TMP/py-agy-root"
 
 # options after positionals, including when POSIXLY_CORRECT is set in the environment
 capture "$TMP/sh-pos" "$TMP/sh-pos.err" "$TMP/sh-pos.rc" env POSIXLY_CORRECT=1 "$ROOT/bin/channel-setup" "$EX" planner --dry-run
@@ -371,17 +397,17 @@ if grep -Fqw auditor "$TMP/sh-pl" || grep -Fqw scribe "$TMP/sh-pl"; then
 else
   ok "planner what omits unrelated nodes"
 fi
-if grep -F -q 'node coder ' "$TMP/sh-pl" && grep -F -q 'message NOTE {' "$TMP/sh-pl" && grep -F -q 'message TASK {' "$TMP/sh-pl"; then
-  ok "planner what includes its edges"
+if grep -qx 'node coder' "$TMP/sh-pl" && grep -F -q 'message NOTE {' "$TMP/sh-pl" && grep -F -q 'message TASK {' "$TMP/sh-pl" && ! grep -qF "$PIN" "$TMP/sh-pl" && ! grep -qF "$PLAN" "$TMP/sh-pl"; then
+  ok "planner what includes its edges and no inbox path"
 else
-  bad "planner what includes its edges"
+  bad "planner what includes its edges and no inbox path"
 fi
 same "planner what shell/go" "$TMP/sh-pl" "$TMP/go-pl"
 
 capture "$TMP/sh-au" "$TMP/sh-au.err" "$TMP/sh-au.rc" "$ROOT/bin/channel-send" "$PLAN" auditor --whatineedtoknow extra
 capture "$TMP/go-au" "$TMP/go-au.err" "$TMP/go-au.rc" "$ROOT/go/channel-send" "$PLAN" auditor DEST VERB "$TMP/bodies/ping.md" --whatineedtoknow
 same "what rejects extra send args" "$TMP/sh-au.err" "$TMP/go-au.err"
-expect_text "what extra usage" "$TMP/sh-au.err" "usage: channel-send FILE NODE --whatineedtoknow"
+expect_text "what extra usage" "$TMP/sh-au.err" "usage: channel-send [FILE] NODE --whatineedtoknow"
 expect_rc "what extra exit" 1 "$TMP/sh-au.rc"
 if [ ! -d "$AIN" ]; then ok "rejected what did not set up"; else bad "rejected what did not set up"; fi
 
@@ -1159,17 +1185,23 @@ NOTE: <text>
 ZEOF
 for n in s r q; do "$ROOT/go/channel-setup" "$Z/z.diag" $n >/dev/null; done
 last_line() { tail -n 1 "$1"; }
-# the how-to-act header tells the agent a lost claim is not an error and to resume watching
+# the header is the short command list. It does not name the plan, an inbox, or a lost claim.
 for ag in grok cursor agy; do
-  capture "$Z/hdr-$ag" "$Z/hdr-$ag.err" "$Z/hdr-$ag.rc" sh -c 'cd "$1" && shift && exec "$@"' sh "$TMP/cur" env CHANNEL_AGENT=$ag "$ROOT/bin/channel-setup" "$Z/z.diag" q -n --whatineedtoknow
-  if grep -q 'claim: if mv or rm of a FILE says No such file, the sender took it back first: you lost the race. Say so in one line (LOST <file>: the sender took it back) and go back to watching for new messages; it is not an error.' "$Z/hdr-$ag" \
-    && grep -q 'NOT-RETRACTED <path> (DEST already has it; you lost the race)' "$Z/hdr-$ag" \
-    && grep -q "go straight back to your inbox watch; do not wait for, look for, or check a reply, DEST's inbox or its claimed/" "$Z/hdr-$ag" \
-    && grep -q 'With no arrow back to <FROM> you cannot send a PONG' "$Z/hdr-$ag" \
-    && ! grep -q 'CONSUMED\|OUTCOME\|outcome/\|CHANNEL_SEND_WAIT\|DEST took it' "$Z/hdr-$ag"; then ok "$ag header: claim lost, retract, no inbox checks"; else bad "$ag header: claim lost / retract lines"; fi
+  capture "$Z/hdr-$ag" "$Z/hdr-$ag.err" "$Z/hdr-$ag.rc" env CHANNEL_AGENT=$ag "$ROOT/bin/channel-setup" "$Z/z.diag" q -n --whatineedtoknow
+  # -n prints the plan path before the header. The header itself must not.
+  awk 'f; /^how to act:$/ { f=1 }' "$Z/hdr-$ag" > "$Z/hdr-$ag.act"
+  if grep -qx 'node q' "$Z/hdr-$ag.act" \
+    && grep -qx '1. Run: channel-arm q' "$Z/hdr-$ag.act" \
+    && grep -qx '3. Send: channel-send q DEST VERB BODYFILE' "$Z/hdr-$ag.act" \
+    && grep -qx "   DELIVERED means the file is in DEST's inbox. Stop. Do not wait for a reply." "$Z/hdr-$ag.act" \
+    && ! grep -qF "$Z/" "$Z/hdr-$ag.act" \
+    && ! grep -q 'agent:' "$Z/hdr-$ag.act" \
+    && ! grep -q 'cursor-channel-watch\|you lost the race\|NOT-RETRACTED' "$Z/hdr-$ag.act"; then
+    ok "$ag header is short and has no plan path"
+  else
+    bad "$ag header is short and has no plan path: $(head -20 "$Z/hdr-$ag" "$Z/hdr-$ag.err")"
+  fi
 done
-if grep -q 'you lost the race (see claim): say so in one line and start the wrapper again' "$Z/hdr-cursor"; then ok "cursor header: gone file is a lost race"; else bad "cursor header: gone file is a lost race"; fi
-if grep -q 'you lost the race (see claim): say so in one line and start the wrapper again' "$Z/hdr-agy"; then ok "agy header: gone file is a lost race"; else bad "agy header: gone file is a lost race"; fi
 for impl in go sh py; do
   case $impl in
     go) S="$ROOT/go/channel-send"; A="$ROOT/go/channel-arm" ;;
@@ -1277,7 +1309,7 @@ for impl in go sh py; do
   done
   if [ "$bad_race" = 0 ] && [ "$nret" -gt 0 ] && [ "$nlost" -gt 0 ]; then ok "$impl claim vs retract race: exactly one wins (retracted $nret, lost $nlost)"; else bad "$impl claim vs retract race: $bad_race inconsistent (retracted $nret, lost $nlost; both must win some)"; fi
   rc=0; $S "$Z/z.diag" s r NOTE -m 'NOTE: x' --retract x > "$Z/$impl-bu" 2>&1 || rc=$?
-  if [ "$rc" = 1 ] && grep -q 'usage: channel-send FILE NODE --retract MESSAGE' "$Z/$impl-bu"; then ok "$impl --retract with send args is refused"; else bad "$impl --retract usage (rc=$rc): $(cat "$Z/$impl-bu")"; fi
+  if [ "$rc" = 1 ] && grep -q 'usage: channel-send \[FILE\] NODE --retract MESSAGE' "$Z/$impl-bu"; then ok "$impl --retract with send args is refused"; else bad "$impl --retract usage (rc=$rc): $(cat "$Z/$impl-bu")"; fi
   rm -rf "$Z"/nodes/*/inbox/*.md "$Z"/nodes/q/inbox/claimed
 done
 
@@ -1337,7 +1369,7 @@ for impl in go sh py; do
     cd "$ROOT"
     capture "$RB/$impl-one" "$RB/$impl-one.err" "$RB/$impl-one.rc" $RBIN
   )
-  if grep -q '^how to act:' "$RB/$impl-one" && grep -q "you are node a " "$RB/$impl-one" && [ "$(cat "$RB/$impl-one.rc")" = 0 ]; then
+  if grep -q '^how to act:' "$RB/$impl-one" && grep -qx 'node a' "$RB/$impl-one" && ! grep -qF "$RB/rb.diag" "$RB/$impl-one" && [ "$(cat "$RB/$impl-one.rc")" = 0 ]; then
     ok "$impl rebind one leftover prints the header"
   else
     bad "$impl rebind one leftover prints the header: $(head -5 "$RB/$impl-one" "$RB/$impl-one.err")"
@@ -1345,18 +1377,18 @@ for impl in go sh py; do
   if ! kill -0 "$pa" 2>/dev/null; then ok "$impl rebind killed the leftover"; else bad "$impl rebind killed the leftover"; kill -9 "$pa" 2>/dev/null || true; fi
   wait "$pa" 2>/dev/null || true
 
-  # rebind under CHANNEL_AGENT=agy prints the agy header
+  # CHANNEL_AGENT does not change the header
   $A "$RB/rb.diag" a > "$RB/$impl-arm-agy" 2>&1 &
   pa=$!
   wait_for "$RB/$impl-arm-agy" READY || true
   (
     cd "$ROOT"
-    capture "$RB/$impl-agy" "$RB/$impl-agy.err" "$RB/$impl-agy.rc" env CHANNEL_AGENT=agy GROK_PROMPT_ROOT="$TMP/cur" $RBIN
+    capture "$RB/$impl-agy" "$RB/$impl-agy.err" "$RB/$impl-agy.rc" env CHANNEL_AGENT=agy $RBIN
   )
-  if grep -q '^how to act:' "$RB/$impl-agy" && grep -qx 'you are node a (agent: agy)' "$RB/$impl-agy" && grep -q 'run_command with WaitMsBeforeAsync: 500 and IsDaemon: false' "$RB/$impl-agy" && [ "$(cat "$RB/$impl-agy.rc")" = 0 ]; then
-    ok "$impl rebind under agy prints the agy header"
+  if [ "$(cat "$RB/$impl-agy.rc")" = 0 ] && diff -q "$RB/$impl-one" "$RB/$impl-agy" >/dev/null; then
+    ok "$impl rebind header ignores CHANNEL_AGENT"
   else
-    bad "$impl rebind under agy prints the agy header: $(head -5 "$RB/$impl-agy" "$RB/$impl-agy.err")"
+    bad "$impl rebind header ignores CHANNEL_AGENT: $(head -5 "$RB/$impl-agy" "$RB/$impl-agy.err")"
   fi
   if ! kill -0 "$pa" 2>/dev/null; then ok "$impl rebind under agy killed the leftover"; else bad "$impl rebind under agy killed the leftover"; kill -9 "$pa" 2>/dev/null || true; fi
   wait "$pa" 2>/dev/null || true
@@ -1381,7 +1413,7 @@ for impl in go sh py; do
     cd "$ROOT"
     capture "$RB/$impl-pid" "$RB/$impl-pid.err" "$RB/$impl-pid.rc" $RBIN --pid "$pa"
   )
-  if grep -q '^how to act:' "$RB/$impl-pid" && grep -q "you are node a " "$RB/$impl-pid"; then
+  if grep -q '^how to act:' "$RB/$impl-pid" && grep -qx 'node a' "$RB/$impl-pid"; then
     ok "$impl rebind --pid takes that watch"
   else
     bad "$impl rebind --pid takes that watch: $(head -5 "$RB/$impl-pid" "$RB/$impl-pid.err")"
@@ -1392,7 +1424,7 @@ for impl in go sh py; do
     cd "$ROOT"
     capture "$RB/$impl-rest" "$RB/$impl-rest.err" "$RB/$impl-rest.rc" $RBIN
   )
-  if grep -q '^how to act:' "$RB/$impl-rest" && grep -q "you are node b " "$RB/$impl-rest"; then
+  if grep -q '^how to act:' "$RB/$impl-rest" && grep -qx 'node b' "$RB/$impl-rest"; then
     ok "$impl rebind takes the remaining watch"
   else
     bad "$impl rebind takes the remaining watch: $(head -5 "$RB/$impl-rest" "$RB/$impl-rest.err")"
@@ -1427,7 +1459,7 @@ for impl in go sh py; do
     n=$((n + 1))
     sleep 0.05
   done
-  if grep -q '^how to act:' "$RB/$impl-wrap" && grep -q "you are node a " "$RB/$impl-wrap" && ! kill -0 "$wp" 2>/dev/null; then
+  if grep -q '^how to act:' "$RB/$impl-wrap" && grep -qx 'node a' "$RB/$impl-wrap" && ! kill -0 "$wp" 2>/dev/null; then
     ok "$impl rebind one leftover through a shell wrapper"
   else
     bad "$impl rebind one leftover through a shell wrapper: $(head -5 "$RB/$impl-wrap" "$RB/$impl-wrap.err" "$RB/$impl-arm-wrap") alive=$(kill -0 "$wp" 2>/dev/null && echo yes || echo no)"
@@ -1521,12 +1553,20 @@ fi
 )
 same "default plan whatineedtoknow shell/go" "$TMP/sh-def-w" "$TMP/go-def-w"
 same "default plan whatineedtoknow shell/py" "$TMP/sh-def-w" "$TMP/py-def-w"
-if grep -q '^how to act:' "$TMP/sh-def-w" && grep -q "plan: $want_plan" "$TMP/sh-def-w" && grep -q "you are node planner " "$TMP/sh-def-w"; then
-  ok "default plan whatineedtoknow names the config"
+if grep -q '^how to act:' "$TMP/sh-def-w" && grep -qx 'node planner' "$TMP/sh-def-w" \
+  && grep -qx '1. Run: channel-arm planner' "$TMP/sh-def-w" \
+  && ! grep -qF "$want_plan" "$TMP/sh-def-w" && ! grep -qF "$WS" "$TMP/sh-def-w"; then
+  ok "default plan whatineedtoknow omits the plan path"
 else
-  bad "default plan whatineedtoknow names the config: $(head -8 "$TMP/sh-def-w" "$TMP/sh-def-w.err")"
+  bad "default plan whatineedtoknow omits the plan path: $(head -8 "$TMP/sh-def-w" "$TMP/sh-def-w.err")"
 fi
 expect_rc "default plan whatineedtoknow exit" 0 "$TMP/sh-def-w.rc"
+wsrec=$(git_plan_record "$WS")
+if [ "$(head -n 1 "$wsrec" | tr -d '\r')" = "$want_plan" ]; then
+  ok "whatineedtoknow with no FILE remembers the standard path"
+else
+  bad "whatineedtoknow with no FILE remembers the standard path: $(cat "$wsrec" 2>/dev/null)"
+fi
 
 (
   cd "$WS"
@@ -1539,6 +1579,24 @@ if grep -q "node planner " "$TMP/sh-def-st" && grep -q "node coder " "$TMP/sh-de
 else
   bad "status no-arg uses default plan: $(cat "$TMP/sh-def-st" "$TMP/sh-def-st.err")"
 fi
+
+# A send with no FILE uses the plan whatineedtoknow remembered.
+# planner -> coder waits, so each delivered file is removed before the next send.
+for impl in sh go py; do
+  case $impl in
+    sh) S="$ROOT/bin/channel-send" ;;
+    go) S="$ROOT/go/channel-send" ;;
+    py) S="python3 $PY send" ;;
+  esac
+  ( cd "$WS" && capture "$TMP/$impl-mem" "$TMP/$impl-mem.err" "$TMP/$impl-mem.rc" $S planner coder NOTE -m 'NOTE: remembered' )
+  f=$(sed -n 's/^DELIVERED //p' "$TMP/$impl-mem")
+  if [ "$(cat "$TMP/$impl-mem.rc")" = 0 ] && [ -n "$f" ] && [ -f "$f" ] && [ "$(dirname "$f")" = "$WS/sandbox/connect/feature-x/nodes/coder/inbox" ]; then
+    ok "$impl send with no FILE uses the remembered plan"
+  else
+    bad "$impl send with no FILE uses the remembered plan (rc=$(cat "$TMP/$impl-mem.rc")): $(cat "$TMP/$impl-mem" "$TMP/$impl-mem.err")"
+  fi
+  rm -f "$f"
+done
 
 NG=$TMP/nongit
 mkdir -p "$NG"
@@ -1553,8 +1611,13 @@ same "no git default plan shell/py" "$TMP/sh-nogit.err" "$TMP/py-nogit.err"
 expect_text "no git default plan text" "$TMP/sh-nogit.err" "no git repository here; pass the plan file (sandbox/connect/<workspace>/config.diag)"
 expect_rc "no git default plan exit" 1 "$TMP/sh-nogit.rc"
 
+# A fresh detached repo has no remembered plan, so an omitted FILE still dies.
+# $WS already has a record from whatineedtoknow; detaching it would use that record.
+DET=$TMP/det
+mkdir -p "$DET"
 (
-  cd "$WS"
+  cd "$DET"
+  git init -q --initial-branch=feature-x
   git -c user.email=t@t -c user.name=t commit --allow-empty -q -m i
   git checkout -q --detach
   capture "$TMP/sh-det" "$TMP/sh-det.err" "$TMP/sh-det.rc" "$ROOT/bin/channel-arm" planner
@@ -1566,10 +1629,6 @@ same "detached HEAD default plan shell/py" "$TMP/sh-det.err" "$TMP/py-det.err"
 expect_text "detached HEAD default plan text" "$TMP/sh-det.err" "git HEAD is detached; pass the plan file or check out the workspace branch"
 expect_rc "detached HEAD default plan exit" 1 "$TMP/sh-det.rc"
 
-(
-  cd "$WS"
-  git checkout -q feature-x
-)
 rm -f "$WS"/sandbox/connect/feature-x/nodes/*/arm.pid
 ( cd "$WS" && exec "$ROOT/go/channel-arm" planner ) > "$TMP/def-arm.out" 2>"$TMP/def-arm.err" &
 pa=$!
@@ -1579,13 +1638,142 @@ wait_for "$TMP/def-arm.out" READY || true
   cd "$WS"
   capture "$TMP/sh-def-rb" "$TMP/sh-def-rb.err" "$TMP/sh-def-rb.rc" "$ROOT/bin/channel-rebind"
 )
-if grep -q '^how to act:' "$TMP/sh-def-rb" && grep -q "you are node planner " "$TMP/sh-def-rb" && grep -q "plan: $want_plan" "$TMP/sh-def-rb" && [ "$(cat "$TMP/sh-def-rb.rc")" = 0 ]; then
+if grep -q '^how to act:' "$TMP/sh-def-rb" && grep -qx 'node planner' "$TMP/sh-def-rb" \
+  && ! grep -qF "$want_plan" "$TMP/sh-def-rb" && [ "$(cat "$TMP/sh-def-rb.rc")" = 0 ]; then
   ok "rebind recovers a one-arg leftover watch"
 else
   bad "rebind recovers a one-arg leftover watch: $(head -8 "$TMP/sh-def-rb" "$TMP/sh-def-rb.err" "$TMP/def-arm.out" "$TMP/def-arm.err")"
 fi
 if ! kill -0 "$pa" 2>/dev/null; then ok "rebind killed the one-arg leftover"; else bad "rebind killed the one-arg leftover"; kill -9 "$pa" 2>/dev/null || true; fi
 wait "$pa" 2>/dev/null || true
+
+# An explicit FILE is remembered. A later send with no FILE uses it.
+# --whatineedtoknow with no FILE remembers the standard path again.
+# A pathless watch that rebind prints is that remembered plan.
+ALT=$WS/alt.diag
+ALT_PIN=$WS/alt/planner/inbox
+ALT_CIN=$WS/alt/coder/inbox
+cat > "$ALT" <<EOF
+blockdiag {
+  planner -> coder;
+}
+/*
+node planner $ALT_PIN
+node coder $ALT_CIN
+verb planner coder MARK
+message MARK {
+A mark.
+body: {
+MARK: <t>
+}
+}
+*/
+EOF
+(
+  cd "$WS"
+  "$ROOT/go/channel-setup" "$ALT" planner >/dev/null
+  "$ROOT/go/channel-setup" "$ALT" coder >/dev/null
+  capture "$TMP/sh-alt-w" "$TMP/sh-alt-w.err" "$TMP/sh-alt-w.rc" "$ROOT/bin/channel-arm" planner --whatineedtoknow
+)
+if [ "$(head -n 1 "$(git_plan_record "$WS")" | tr -d '\r')" = "$want_plan" ] \
+  && grep -q 'NOTE' "$TMP/sh-alt-w" && ! grep -q 'MARK' "$TMP/sh-alt-w" && ! grep -qF "$WS" "$TMP/sh-alt-w"; then
+  ok "whatineedtoknow with no FILE resets to the standard path"
+else
+  bad "whatineedtoknow with no FILE resets to the standard path: record=$(head -n 1 "$(git_plan_record "$WS")" 2>/dev/null) $(head -8 "$TMP/sh-alt-w" "$TMP/sh-alt-w.err")"
+fi
+# planner -> coder waits, so each delivered file is removed before the next send.
+for impl in sh go py; do
+  case $impl in
+    sh) S="$ROOT/bin/channel-send" ;;
+    go) S="$ROOT/go/channel-send" ;;
+    py) S="python3 $PY send" ;;
+  esac
+  ( cd "$WS" && capture "$TMP/$impl-alt" "$TMP/$impl-alt.err" "$TMP/$impl-alt.rc" $S "$ALT" planner coder MARK -m 'MARK: explicit' )
+  f=$(sed -n 's/^DELIVERED //p' "$TMP/$impl-alt")
+  if [ "$(cat "$TMP/$impl-alt.rc")" = 0 ] && [ -n "$f" ] && [ "$(dirname "$f")" = "$ALT_CIN" ]; then
+    ok "$impl explicit FILE sends on that plan"
+  else
+    bad "$impl explicit FILE sends on that plan (rc=$(cat "$TMP/$impl-alt.rc")): $(cat "$TMP/$impl-alt" "$TMP/$impl-alt.err")"
+  fi
+  rm -f "$f"
+done
+if [ "$(head -n 1 "$(git_plan_record "$WS")" | tr -d '\r')" = "$ALT" ]; then
+  ok "explicit FILE is remembered"
+else
+  bad "explicit FILE is remembered: $(head -n 1 "$(git_plan_record "$WS")" 2>/dev/null)"
+fi
+for impl in sh go py; do
+  case $impl in
+    sh) S="$ROOT/bin/channel-send" ;;
+    go) S="$ROOT/go/channel-send" ;;
+    py) S="python3 $PY send" ;;
+  esac
+  ( cd "$WS" && capture "$TMP/$impl-bare" "$TMP/$impl-bare.err" "$TMP/$impl-bare.rc" $S planner coder MARK -m 'MARK: bare' )
+  f=$(sed -n 's/^DELIVERED //p' "$TMP/$impl-bare")
+  if [ "$(cat "$TMP/$impl-bare.rc")" = 0 ] && [ -n "$f" ] && [ "$(dirname "$f")" = "$ALT_CIN" ]; then
+    ok "$impl send with no FILE uses the explicit plan"
+  else
+    bad "$impl send with no FILE uses the explicit plan (rc=$(cat "$TMP/$impl-bare.rc")): $(cat "$TMP/$impl-bare" "$TMP/$impl-bare.err")"
+  fi
+  rm -f "$f"
+done
+(
+  cd "$WS"
+  capture "$TMP/sh-back" "$TMP/sh-back.err" "$TMP/sh-back.rc" "$ROOT/bin/channel-arm" planner --whatineedtoknow
+  capture "$TMP/go-back" "$TMP/go-back.err" "$TMP/go-back.rc" "$ROOT/go/channel-arm" planner --whatineedtoknow
+  capture "$TMP/py-back" "$TMP/py-back.err" "$TMP/py-back.rc" python3 "$PY" arm planner --whatineedtoknow
+)
+same "reset whatineedtoknow shell/go" "$TMP/sh-back" "$TMP/go-back"
+same "reset whatineedtoknow shell/py" "$TMP/sh-back" "$TMP/py-back"
+if [ "$(head -n 1 "$(git_plan_record "$WS")" | tr -d '\r')" = "$want_plan" ]; then
+  ok "whatineedtoknow after an explicit FILE remembers the standard path"
+else
+  bad "whatineedtoknow after an explicit FILE remembers the standard path: $(head -n 1 "$(git_plan_record "$WS")" 2>/dev/null)"
+fi
+rm -f "$WS"/sandbox/connect/feature-x/nodes/coder/inbox/*.md
+(
+  cd "$WS"
+  capture "$TMP/sh-std" "$TMP/sh-std.err" "$TMP/sh-std.rc" "$ROOT/bin/channel-send" planner coder NOTE -m 'NOTE: standard again'
+)
+f=$(sed -n 's/^DELIVERED //p' "$TMP/sh-std")
+if [ "$(cat "$TMP/sh-std.rc")" = 0 ] && [ -n "$f" ] && [ "$(dirname "$f")" = "$WS/sandbox/connect/feature-x/nodes/coder/inbox" ]; then
+  ok "send after reset uses the standard path"
+else
+  bad "send after reset uses the standard path (rc=$(cat "$TMP/sh-std.rc")): $(cat "$TMP/sh-std" "$TMP/sh-std.err")"
+fi
+
+# Pathless arm + rebind follows the remembered plan, not the branch default.
+(
+  cd "$WS"
+  "$ROOT/bin/channel-send" "$ALT" planner coder MARK -m 'MARK: again' >/dev/null
+)
+for impl in sh go py; do
+  case $impl in
+    sh) A="$ROOT/bin/channel-arm"; RBIN="$ROOT/bin/channel-rebind" ;;
+    go) A="$ROOT/go/channel-arm"; RBIN="$ROOT/go/channel-rebind" ;;
+    py) A="python3 $PY arm"; RBIN="python3 $PY rebind" ;;
+  esac
+  rm -f "$WS"/alt/planner/arm.pid "$WS"/sandbox/connect/feature-x/nodes/planner/arm.pid
+  pkill -9 -f "$ALT" 2>/dev/null || true
+  ( cd "$WS" && exec $A planner ) > "$TMP/alt-arm-$impl.out" 2>"$TMP/alt-arm-$impl.err" &
+  pa=$!
+  echo "$pa" >> "$PIDS"
+  wait_for "$TMP/alt-arm-$impl.out" READY || true
+  (
+    cd "$WS"
+    capture "$TMP/alt-rb-$impl" "$TMP/alt-rb-$impl.err" "$TMP/alt-rb-$impl.rc" $RBIN
+  )
+  if grep -q 'MARK' "$TMP/alt-rb-$impl" && ! grep -q 'NOTE' "$TMP/alt-rb-$impl" \
+    && ! grep -qF "$want_plan" "$TMP/alt-rb-$impl" && [ "$(cat "$TMP/alt-rb-$impl.rc")" = 0 ] \
+    && [ "$(head -n 1 "$(git_plan_record "$WS")" | tr -d '\r')" = "$ALT" ]; then
+    ok "$impl rebind of a pathless watch uses the remembered plan"
+  else
+    bad "$impl rebind of a pathless watch uses the remembered plan: record=$(head -n 1 "$(git_plan_record "$WS")" 2>/dev/null) $(head -12 "$TMP/alt-rb-$impl" "$TMP/alt-rb-$impl.err" "$TMP/alt-arm-$impl.out" "$TMP/alt-arm-$impl.err")"
+  fi
+  if ! kill -0 "$pa" 2>/dev/null; then ok "$impl rebind killed the pathless watch"; else bad "$impl rebind killed the pathless watch"; kill -9 "$pa" 2>/dev/null || true; fi
+  wait "$pa" 2>/dev/null || true
+  # The next impl's explicit send has to remember ALT again: rebind just wrote it, so it stays ALT.
+done
 
 # Missing default file: same git layout, no config.
 MISS=$TMP/miss

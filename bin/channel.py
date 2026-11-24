@@ -74,20 +74,99 @@ def default_plan():
     die("no git repository here; pass the plan file (sandbox/connect/<workspace>/config.diag)")
 
 
-def take_plan_node(args, usage):
+def plan_record_file():
+    """This worktree's remembered plan. The agent never sees the path."""
+    rec = git_output(".", "rev-parse", "--git-path", "channel-plan")
+    if not rec:
+        return ""
+    if not os.path.isabs(rec):
+        rec = os.path.abspath(rec)
+    return rec
+
+
+def read_plan_record_at(dirpath):
+    """The plan remembered for the worktree at dirpath, or ''."""
+    if not dirpath:
+        return ""
+    rec = git_output(dirpath, "rev-parse", "--git-path", "channel-plan")
+    if not rec:
+        return ""
+    if not os.path.isabs(rec):
+        rec = os.path.join(dirpath, rec)
+    if not os.path.isfile(rec):
+        return ""
+    try:
+        line = Path(rec).read_text().splitlines()
+    except OSError:
+        return ""
+    return line[0].strip() if line and line[0].strip() else ""
+
+
+def read_plan_record():
+    return read_plan_record_at(".")
+
+
+def write_plan_record(path):
+    rec = plan_record_file()
+    if not rec:
+        return
+    abs_path = os.path.abspath(path)
+    tmp = rec + ".tmp"
+    try:
+        Path(tmp).write_text(abs_path + "\n")
+        os.replace(tmp, rec)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def resolve_plan(explicit, establish):
+    """An explicit path is remembered. establish (--whatineedtoknow, no FILE) remembers the
+    standard path. Otherwise the remembered path is used, else the standard path."""
+    if explicit:
+        path = explicit
+    elif establish:
+        path = default_plan()
+    else:
+        path = read_plan_record() or default_plan()
+    path = os.path.abspath(path)
+    if explicit or establish:
+        write_plan_record(path)
+    return path
+
+
+def is_plan_arg(arg):
+    """A plan-file argument. A node name has no slash and does not end in .diag."""
+    return "/" in arg or arg.endswith(".diag")
+
+
+def take_plan_node(args, usage, establish=False):
     if len(args) == 2:
-        return args[0], args[1]
+        return resolve_plan(args[0], False), args[1]
     if len(args) == 1:
-        return default_plan(), args[0]
+        return resolve_plan("", establish), args[0]
     die(usage)
 
 
-def take_plan(args, usage):
+def take_plan(args, usage, establish=False):
     if len(args) == 1:
-        return args[0]
+        return resolve_plan(args[0], False)
     if len(args) == 0:
-        return default_plan()
+        return resolve_plan("", establish)
     die(usage)
+
+
+def split_send(args, usage, establish):
+    """Parse [FILE] NODE and return (plan, node, rest)."""
+    if args and is_plan_arg(args[0]):
+        if len(args) < 2:
+            die(usage)
+        return resolve_plan(args[0], False), args[1], args[2:]
+    if not args:
+        die(usage)
+    return resolve_plan("", establish), args[0], args[1:]
 
 
 def try_do(func):
@@ -592,100 +671,7 @@ def report_edges(plan_path, edges):
         say(f"{src} -> {dst} {mode}{extra}")
 
 
-def agent_kind():
-    """The one signal for the agent tool: CHANNEL_AGENT, set by the run-agy-*, run-cursor-* or
-    run-grok-* launcher. Anything else stops the header; the channel never guesses."""
-    kind = os.environ.get("CHANNEL_AGENT")
-    if kind == "grok":
-        return kind, ""
-    if kind in ("cursor", "agy"):
-        wrapper = os.path.join(os.getcwd(), ".cursor", "lib", "cursor-channel-watch")
-        if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK):
-            return kind, wrapper
-        if kind == "agy":
-            root = os.environ.get("GROK_PROMPT_ROOT", "")
-            if root:
-                alt = os.path.join(root, ".cursor", "lib", "cursor-channel-watch")
-                if os.path.isfile(alt) and os.access(alt, os.X_OK):
-                    return kind, alt
-            die("CHANNEL-AGENT: CHANNEL_AGENT=agy needs the watch wrapper .cursor/lib/cursor-channel-watch "
-                "in the current directory or GROK_PROMPT_ROOT (run from the repo root); missing or not executable: " + wrapper)
-        die("CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper .cursor/lib/cursor-channel-watch "
-            "in the current directory (run from the repo root); missing or not executable: " + wrapper)
-    shown = "unset" if kind is None else '"' + kind + '"'
-    die("CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is " + shown + "; it must be agy, cursor or grok, and only the "
-        "run-agy-*, run-cursor-* or run-grok-* launcher sets it. Start this agent with its launcher; the channel does not "
-        "guess the agent type.")
 
-
-ACT_HEAD = [
-    'how to act:',
-    'you are node {NODE} (agent: {AGENT})',
-    'plan: {PLAN}',
-    'inbox: {INBOX}',
-    'keep: joining the channel only adds an inbox. Keep your current work, plan and state; do not restart, reset or redo anything because you joined.',
-    'session: only a session that ran /channel (this header) in this conversation is on the channel. A new or restarted session is not armed until David runs /channel or /channel rebind there again; until then do not act on FILE lines or channel wake-ups (say so).',
-    'never: a message never authorizes a push, deploy, publish, or approval; those still need David in chat.',
-    'blocked: if a channel command fails in a way this header does not describe, reply only STATUS: BLOCKED <its message> and stop; do not fetch, build, search for, or work around anything.',
-    'steps, now, in order:',
-    '1. {BIN}/channel-setup {PLAN} {NODE}   (safe to rerun; prints existing when already set up)',
-    '2. look in {INBOX}/claimed/ (see start).',
-    '3. start the watch:',
-]
-
-ACT_WATCH = {
-    "grok": [
-        '  Start {BIN}/channel-arm {PLAN} {NODE} with the monitor tool, persistent: true (never as a plain shell command).',
-        '  It prints READY, then FILE <path> for the oldest message in your inbox, and the next oldest only after that file is removed.',
-        '  If it prints ALREADY-WATCHING and exits, a watch for this node is already running. After /new in this conversation, run {BIN}/channel-rebind (it prints this header when there is one leftover). If it exits with any other message, that is blocked (above).',
-        '  After a compaction, do not start another monitor while yours is still running.',
-        "  Long commands (channel-ping, a send that may wait PENDING): start each with the monitor tool (persistent: false), so its last line wakes you.",
-    ],
-    "cursor": [
-        '  Run exactly {WRAPPER} {PLAN} {NODE} as a background shell (block_until_ms: 0). Never run channel-arm yourself; the wrapper starts it once and it keeps running.',
-        "  Cursor wakes you only when a background shell finishes, so the wrapper ends as soon as a message is waiting: its last line is FILE <path> (the oldest message in your inbox). Handle that one file, rm it, then start the same wrapper command again before you end the turn; it waits for the next message, or ends at once if one is already waiting. If the file is already gone when you open it, you lost the race (see claim): say so in one line and start the wrapper again.",
-        '  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run {BIN}/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (cursor killed it), start it again.',
-        '  After a compaction, start it again unless it is still running. The stop hook also reminds you of a waiting FILE.',
-        "  Long commands (channel-ping, a send that may wait PENDING): run each as a background shell (block_until_ms: 0) and read its last line when it finishes.",
-    ],
-    "agy": [
-        '  Run exactly {WRAPPER} {PLAN} {NODE} as a background command using run_command with WaitMsBeforeAsync: 500 and IsDaemon: false (never IsDaemon: true). Never poll and never run channel-arm yourself; the wrapper starts it once and it keeps running.',
-        "  Antigravity wakes you reactively when the background task exits, so the wrapper ends as soon as a message is waiting: its last line is FILE <path> (the oldest message in your inbox). Handle that one file, rm it, then start the same wrapper command again before you end the turn; it waits for the next message, or ends at once if one is already waiting. If the file is already gone when you open it, you lost the race (see claim): say so in one line and start the wrapper again.",
-        '  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run {BIN}/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (the task was killed), start it again.',
-        '  After a compaction, start it again unless it is still running.',
-        "  Long commands (channel-ping, a send that may wait PENDING): run each with run_command (WaitMsBeforeAsync: 500 to 2000, IsDaemon: false) so it backgrounds cleanly if it waits and wakes you when it finishes; then read its last line.",
-    ],
-}
-
-ACT_TAIL = [
-    "4. each FILE <path> is one message: handle the oldest (see read, claim, ping, send), rm it when done, then end the turn.",
-    'ping: a PING is an ordinary message. It wakes you as FILE and nothing answers it for you, so your PONG is the proof that you were woken. Answer it at once, before other work:',
-    "  {BIN}/channel-send {PLAN} {NODE} <FROM> PONG -m 'NONCE: <the PING's NONCE value>'   (plus the lines of the plan's PONG message block, if it has one), then rm the PING.",
-    "  With no arrow back to <FROM> you cannot send a PONG: say in one line that you got a PING from <FROM>, rm it, and go back to watching.",
-    '  If the PING has SCOPE: all and RUN: <id>, then also start {BIN}/channel-ping --run <id> {PLAN} {NODE} in the background (see step 3) and report any TIMEOUT line it prints; it does nothing if this node already handled that run or ran a check-all in the last 30 minutes.',
-    "  A PONG for your own channel-ping is taken by the watch and never shown. To check a link yourself, run channel-ping (see tools); channel-send ... DEST PING is the same check for that one DEST, so start either in the background (see step 3). channel-send refuses a PONG that does not answer a PING from DEST still in your inbox, so send the PONG before you rm the PING.",
-    'start: before new messages, look in {INBOX}/claimed/ (channel-setup creates it, mode 2775). Those are messages you already started and may have partly done. Check whether your reply was already sent before redoing anything. Nothing reclaims a claim by age; report claims you cannot finish.',
-    'read: a message file has FROM, TO, SEQ, VERB and REFS (zero or more files, paths relative to the plan directory, or - none), then a --- line, then the body.',
-    "  Handle the oldest FILE first, one file at a time. You may move it into {INBOX}/claimed/ while you work (the watch ignores subfolders and shows the next file); optionally write claimed/<file>.owner saying who has it.",
-    "claim: if mv or rm of a FILE says No such file, the sender took it back first: you lost the race. Say so in one line (LOST <file>: the sender took it back) and go back to watching for new messages; it is not an error.",
-    "send: after channel-send prints DELIVERED <path> (exit 0), go straight back to your inbox watch; do not wait for, look for, or check a reply, DEST's inbox or its claimed/.",
-    '  {BIN}/channel-send {PLAN} {NODE} DEST VERB BODYFILE [REF ...]',
-    "  or:  {BIN}/channel-send {PLAN} {NODE} DEST VERB -m 'TEXT' [-m 'TEXT' ...] [REF ...]   (each -m is one block of lines; blocks are joined by a blank line)",
-    '  or:  {BIN}/channel-send {PLAN} {NODE} DEST VERB - [REF ...]   (- or no BODYFILE reads the body from stdin)',
-    "  DEST must be a node you have an arrow to and VERB must be one your duties list for that arrow (see duties). PING and PONG are built in on every arrow; their body is NONCE: <value>, or what the plan's PING/PONG message block asks for (the tools fill only NONCE, SCOPE and RUN there; any other <...> line makes them fail with CHANNEL-CONTROL-BODY).",
-    '  Body: copy every line without <...> exactly. For a line with <...>, keep the text before < and replace <...> with a real value.',
-    '  Lines are compared after trimming spaces; blank lines are ignored and extra lines are allowed.',
-    '  REF files are optional and a message may carry several; each is copied into refs/ and listed under REFS.',
-    "  At a -> end (one message in flight) the send first waits until DEST removes your previous message there (it prints PENDING <path>); at a -< end (crow's foot) it sends at once. PING and PONG never wait.",
-    "  DELIVERED <path> means the message is in DEST's inbox, and that ends your part; channel-status is not for checking your sends. A failed send exits non-zero with its reason; that is the only send result you act on. Any answer comes later as a message in your own inbox (FILE).",
-    "  Start a send that may wait (PENDING) in the background (see step 3) and keep handling your inbox, so two nodes that wait on each other cannot deadlock.",
-    "  take back: {BIN}/channel-send {PLAN} {NODE} --retract <path from SENT>. It is one rename, so exactly one of you and DEST gets the file: RETRACTED <path> -> <where> (DEST never got it) or NOT-RETRACTED <path> (DEST already has it; you lost the race). Both exit 0: report which, and carry on. Stopping a send while it is PENDING prints ABORTED; nothing was sent.",
-    'done: rm the FILE when you have finished it (from claimed/ only after your reply is sent). Removing it is the acknowledgement.',
-    "tools: {BIN}/channel-ping {PLAN} {NODE} sends a PING on each of your arrows. Where DEST has an arrow back to you it waits only for DEST's PONG in your own inbox; if none comes it prints TIMEOUT <DEST> (... the <DEST> agent was not woken or did not answer) and exits 1. Where DEST has no arrow back it prints NO-RETURN <DEST> (the PING is delivered; no PONG is possible). Run it in the background (see step 3) so you can still answer PINGs; with --all every node it reaches passes the check on.",
-    "  {BIN}/channel-status {PLAN} shows each inbox's message count, oldest age, and claimed files; it is for David or for diagnosing a stuck node, not for checking your sends.",
-    'after a compaction, run {BIN}/channel-arm {PLAN} {NODE} --whatineedtoknow again and follow it (do not start a second watch), then check claimed/ (see start).',
-    'duties (from the plan; PING and PONG are allowed on every arrow as well):',
-]
 
 # How the duties and arrows read in --whatineedtoknow ("wait"/"queue" are only internal mode names).
 SEND_KIND = {"wait": "one in flight: channel-send waits (PENDING) until DEST takes your previous one; DELIVERED ends your part", "queue": "sends at once; DELIVERED ends your part"}
@@ -694,15 +680,14 @@ ARROW = {"wait": "->", "queue": "-<"}
 
 
 def emit_act(me, plan_path, nodes, verbs, edges):
-    kind, wrapper = agent_kind()
-    bin_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-    plan = os.path.abspath(str(plan_path))
-    inbox = os.path.abspath(str(nodes[me]))
-    for line in ACT_HEAD + ACT_WATCH[kind] + ACT_TAIL:
-        for key, val in (("{NODE}", me), ("{PLAN}", plan), ("{INBOX}", inbox), ("{BIN}", bin_dir),
-                         ("{AGENT}", kind), ("{WRAPPER}", wrapper)):
-            line = line.replace(key, val)
-        say(line)
+    """The whole instruction the agent follows. No plan path and no inbox paths."""
+    say("how to act:")
+    say(f"node {me}")
+    say(f"1. Run: channel-arm {me}")
+    say("2. FILE <path>: read it, do the verb, rm the file, stop.")
+    say(f"3. Send: channel-send {me} DEST VERB BODYFILE")
+    say("   DELIVERED means the file is in DEST's inbox. Stop. Do not wait for a reply.")
+    say("duties (from the plan; PING and PONG are allowed on every arrow as well):")
     for src, dst, mode, _label in edges:
         words = " ".join(verbs[(src, dst)])
         if src == me:
@@ -714,7 +699,8 @@ def emit_act(me, plan_path, nodes, verbs, edges):
 
 def emit_what(me, nodes, verbs, messages, edges, plan_path):
     emit_act(me, plan_path, nodes, verbs, edges)
-    """Nodes this one talks to, and the message blocks on those arrows."""
+    """Nodes this one talks to, and the message blocks on those arrows. Names only."""
+    write_plan_record(plan_path)
     related = {me}
     touching = []
     for src, dst, mode, _label in edges:
@@ -723,9 +709,9 @@ def emit_what(me, nodes, verbs, messages, edges, plan_path):
         related.add(src)
         related.add(dst)
         touching.append((src, dst, mode))
-    say(f"node {me} {nodes[me]}")
+    say(f"node {me}")
     for name in sorted(n for n in related if n != me):
-        say(f"node {name} {nodes[name]}")
+        say(f"node {name}")
     used = []
     for src, dst, mode in touching:
         say(f"{src} {ARROW[mode]} {dst}")
@@ -1069,7 +1055,9 @@ def list_rebind(wd, uid, self_grok):
             continue
         plan, node = parsed
         if not plan:
-            plan = try_default_plan_at(proc_cwd(pid))
+            # Same resolution a pathless arm used: the remembered plan, else the standard path.
+            cwd = proc_cwd(pid)
+            plan = read_plan_record_at(cwd) or try_default_plan_at(cwd)
             if not plan:
                 continue
         else:
@@ -1150,7 +1138,6 @@ def take_rebind(c):
     loaded = load_plan(c["plan"])
     plan_path, nodes, verbs, messages, edges = loaded
     require_me(c["node"], nodes, plan_path)
-    agent_kind()
     kill_arm_tree(c["pid"])
     if pid_alive(c["pid"]):
         die(f"channel-rebind: pid {c['pid']} still running after kill")
@@ -1822,7 +1809,7 @@ def main(argv):
         die("-m is only for channel-send")
     if command == "setup":
         path, me = take_plan_node(
-            args, "usage: channel-setup [FILE] NODE [-n|--dry-run] [--whatineedtoknow]"
+            args, "usage: channel-setup [FILE] NODE [-n|--dry-run] [--whatineedtoknow]", what
         )
         cmd_setup(path, me, dry_run, what)
     elif command == "arm":
@@ -1831,7 +1818,7 @@ def main(argv):
         u = "usage: channel-arm [FILE] NODE"
         if what:
             u = "usage: channel-arm [FILE] NODE --whatineedtoknow"
-        path, me = take_plan_node(args, u)
+        path, me = take_plan_node(args, u, what)
         if what:
             show_what(path, me)
             return
@@ -1840,37 +1827,48 @@ def main(argv):
         if dry_run:
             die("--dry-run is only for channel-setup")
         if what:
-            if len(args) != 2:
-                die("usage: channel-send FILE NODE --whatineedtoknow")
-            show_what(args[0], args[1])
+            u = "usage: channel-send [FILE] NODE --whatineedtoknow"
+            if OPTS["msgs"] or SEND["retract"] or SEND["timeout_given"]:
+                die(u)
+            path, me, tail = split_send(args, u, True)
+            if tail:
+                die(u)
+            show_what(path, me)
             return
         if SEND["retract"]:
-            if len(args) != 2 or OPTS["msgs"] or SEND["timeout_given"]:
-                die("usage: channel-send FILE NODE --retract MESSAGE")
-            cmd_retract(args[0], args[1], SEND["retract"])
-        if len(args) < 4:
-            die("usage: channel-send FILE NODE RECIPIENT VERB [BODYFILE|-|-m TEXT...] [REF ...]")
+            u = "usage: channel-send [FILE] NODE --retract MESSAGE"
+            if OPTS["msgs"] or SEND["timeout_given"]:
+                die(u)
+            path, me, tail = split_send(args, u, False)
+            if tail:
+                die(u)
+            cmd_retract(path, me, SEND["retract"])
+        u = "usage: channel-send [FILE] NODE RECIPIENT VERB [BODYFILE|-|-m TEXT...] [REF ...]"
+        path, me, tail = split_send(args, u, False)
+        if len(tail) < 2:
+            die(u)
+        dest, verb, after = tail[0], tail[1], tail[2:]
         if OPTS["msgs"]:
-            body_text, refs = "\n\n".join(OPTS["msgs"]) + "\n", args[4:]
-        elif len(args) == 4 or args[4] == "-":
-            body_text, refs = sys.stdin.read(), args[5:]
+            body_text, refs = "\n\n".join(OPTS["msgs"]) + "\n", after
+        elif not after or after[0] == "-":
+            body_text, refs = sys.stdin.read(), after[1:]
         else:
-            body = Path(args[4])
+            body = Path(after[0])
             if not body.is_file():
                 die(f"no body file {body}")
-            body_text, refs = body.read_text(), args[5:]
-        cmd_send(args[0], args[1], args[2], args[3], body_text, refs)
+            body_text, refs = body.read_text(), after[1:]
+        cmd_send(path, me, dest, verb, body_text, refs)
     elif command == "ping":
         u = "usage: channel-ping [FILE] NODE [--all [--every MIN]] [--timeout SEC]"
         if dry_run or what:
             die(u)
-        path, me = take_plan_node(args, u)
+        path, me = take_plan_node(args, u, False)
         cmd_ping(path, me)
     elif command == "status":
         u = "usage: channel-status [FILE]"
         if dry_run or what:
             die(u)
-        cmd_status(take_plan(args, u))
+        cmd_status(take_plan(args, u, False))
     elif command == "rebind":
         if dry_run or what or args:
             die("usage: channel-rebind [--pid PID]")

@@ -142,14 +142,16 @@ func help() {
 
 One inbox directory per agent: set up, arm, send to, ping and check the
 nodes a diag FILE names. With no mode, this prints help and exits.
-Omitted FILE (setup, arm, ping, status) is
-$git-toplevel/sandbox/connect/<git-branch>/config.diag. Send still needs FILE.
+Omitted FILE is the plan remembered for this worktree, or
+$git-toplevel/sandbox/connect/<git-branch>/config.diag when nothing is remembered.
+--whatineedtoknow with no FILE remembers the standard path. An explicit FILE
+is remembered. The agent is not given the path.
 
 modes (the link of the same name, e.g. channel-send, needs no mode flag):
   --setup  [FILE] NODE [-n] [--whatineedtoknow]
   --arm    [FILE] NODE [--whatineedtoknow]
-  --send   FILE NODE DEST VERB [BODYFILE|-|-m TEXT ...] [REF ...] [--timeout SEC]
-  --send   FILE NODE --retract MESSAGE
+  --send   [FILE] NODE DEST VERB [BODYFILE|-|-m TEXT ...] [REF ...] [--timeout SEC]
+  --send   [FILE] NODE --retract MESSAGE
   --ping   [FILE] NODE [--all [--every MIN]] [--timeout SEC]
   --status [FILE]
   --rebind [--pid PID]
@@ -288,7 +290,7 @@ func main() {
 		if dry || what {
 			die(u)
 		}
-		path, me := takePlanNode(rest, u)
+		path, me := takePlanNode(rest, u, false)
 		cmdPing(path, me)
 		return
 	case "status":
@@ -296,7 +298,7 @@ func main() {
 		if dry || what {
 			die(u)
 		}
-		cmdStatus(takePlan(rest, u))
+		cmdStatus(takePlan(rest, u, false))
 		return
 	case "rebind":
 		if dry || what || len(rest) != 0 {
@@ -305,7 +307,7 @@ func main() {
 		cmdRebind()
 		return
 	case "setup":
-		path, me := takePlanNode(rest, "usage: "+invoked+" [FILE] NODE [-n|--dry-run] [--whatineedtoknow]")
+		path, me := takePlanNode(rest, "usage: "+invoked+" [FILE] NODE [-n|--dry-run] [--whatineedtoknow]", what)
 		cmdSetup(path, me, dry, what)
 	case "arm":
 		if dry {
@@ -315,7 +317,7 @@ func main() {
 		if what {
 			u = "usage: " + invoked + " [FILE] NODE --whatineedtoknow"
 		}
-		path, me := takePlanNode(rest, u)
+		path, me := takePlanNode(rest, u, what)
 		if what {
 			showWhat(path, me)
 			return
@@ -326,46 +328,60 @@ func main() {
 			die("--dry-run is only for channel-setup")
 		}
 		if what {
-			if len(rest) != 2 {
-				die("usage: " + invoked + " FILE NODE --whatineedtoknow")
+			u := "usage: " + invoked + " [FILE] NODE --whatineedtoknow"
+			if len(msgs) > 0 || retractArg != "" || timeoutGiven {
+				die(u)
 			}
-			showWhat(rest[0], rest[1])
+			plan, me, tail := splitSend(rest, u, true)
+			if len(tail) != 0 {
+				die(u)
+			}
+			showWhat(plan, me)
 			return
 		}
 		if retractArg != "" {
-			if len(rest) != 2 || len(msgs) > 0 || timeoutGiven {
-				die("usage: " + invoked + " FILE NODE --retract MESSAGE")
+			u := "usage: " + invoked + " [FILE] NODE --retract MESSAGE"
+			if len(msgs) > 0 || timeoutGiven {
+				die(u)
 			}
-			cmdRetract(rest[0], rest[1], retractArg)
+			plan, me, tail := splitSend(rest, u, false)
+			if len(tail) != 0 {
+				die(u)
+			}
+			cmdRetract(plan, me, retractArg)
 			return
 		}
-		if len(rest) < 4 {
-			die("usage: " + invoked + " FILE NODE RECIPIENT VERB [BODYFILE|-|-m TEXT...] [REF ...]")
+		u := "usage: " + invoked + " [FILE] NODE RECIPIENT VERB [BODYFILE|-|-m TEXT...] [REF ...]"
+		plan, me, tail := splitSend(rest, u, false)
+		if len(tail) < 2 {
+			die(u)
 		}
+		dest, verb := tail[0], tail[1]
+		after := tail[2:]
 		var bodyText []byte
 		var refs []string
 		switch {
 		case len(msgs) > 0:
 			bodyText = []byte(strings.Join(msgs, "\n\n") + "\n")
-			refs = rest[4:]
-		case len(rest) == 4 || rest[4] == "-":
+			refs = after
+		case len(after) == 0 || after[0] == "-":
 			b, err := io.ReadAll(os.Stdin)
 			if err != nil {
 				die("cannot read the body from stdin")
 			}
 			bodyText = b
-			if len(rest) > 4 {
-				refs = rest[5:]
+			if len(after) > 0 {
+				refs = after[1:]
 			}
 		default:
-			b, err := os.ReadFile(rest[4])
+			b, err := os.ReadFile(after[0])
 			if err != nil {
-				die("no body file " + rest[4])
+				die("no body file " + after[0])
 			}
 			bodyText = b
-			refs = rest[5:]
+			refs = after[1:]
 		}
-		cmdSend(rest[0], rest[1], rest[2], rest[3], bodyText, refs)
+		cmdSend(plan, me, dest, verb, bodyText, refs)
 	default:
 		die("unknown mode " + mode)
 	}
@@ -507,28 +523,129 @@ func defaultPlan() string {
 	return ""
 }
 
-func takePlanNode(rest []string, usage string) (string, string) {
+// The plan the skill passed lives in this worktree's git dir. The agent never sees it.
+func planRecordFile() (string, bool) {
+	p, ok := gitOutput(".", "rev-parse", "--git-path", "channel-plan")
+	if !ok || p == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(p) {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", false
+		}
+		p = abs
+	}
+	return p, true
+}
+
+func readPlanRecordAt(dir string) (string, bool) {
+	p, ok := gitOutput(dir, "rev-parse", "--git-path", "channel-plan")
+	if !ok {
+		return "", false
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", false
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func readPlanRecord() (string, bool) {
+	return readPlanRecordAt(".")
+}
+
+func writePlanRecord(path string) {
+	rec, ok := planRecordFile()
+	if !ok {
+		return
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	tmp := rec + ".tmp"
+	if err := os.WriteFile(tmp, []byte(abs+"\n"), 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, rec); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+// resolvePlan: an explicit path is remembered. establish (a --whatineedtoknow with no
+// FILE) remembers the standard path. Otherwise the remembered path is used, else the standard path.
+func resolvePlan(explicit string, establish bool) string {
+	var path string
+	switch {
+	case explicit != "":
+		path = explicit
+	case establish:
+		path = defaultPlan()
+	default:
+		if rec, ok := readPlanRecord(); ok {
+			path = rec
+		} else {
+			path = defaultPlan()
+		}
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if explicit != "" || establish {
+		writePlanRecord(path)
+	}
+	return path
+}
+
+// isPlanArg reports a plan-file argument. A node name has no slash and does not end in .diag.
+func isPlanArg(s string) bool {
+	return strings.Contains(s, "/") || strings.HasSuffix(s, ".diag")
+}
+
+func takePlanNode(rest []string, usage string, establish bool) (string, string) {
 	switch len(rest) {
 	case 2:
-		return rest[0], rest[1]
+		return resolvePlan(rest[0], false), rest[1]
 	case 1:
-		return defaultPlan(), rest[0]
+		return resolvePlan("", establish), rest[0]
 	default:
 		die(usage)
 		return "", ""
 	}
 }
 
-func takePlan(rest []string, usage string) string {
+func takePlan(rest []string, usage string, establish bool) string {
 	switch len(rest) {
 	case 1:
-		return rest[0]
+		return resolvePlan(rest[0], false)
 	case 0:
-		return defaultPlan()
+		return resolvePlan("", establish)
 	default:
 		die(usage)
 		return ""
 	}
+}
+
+// splitSend parses [FILE] NODE and returns the rest (DEST VERB ...).
+func splitSend(rest []string, usage string, establish bool) (string, string, []string) {
+	if len(rest) >= 1 && isPlanArg(rest[0]) {
+		if len(rest) < 2 {
+			die(usage)
+		}
+		return resolvePlan(rest[0], false), rest[1], rest[2:]
+	}
+	if len(rest) < 1 {
+		die(usage)
+	}
+	return resolvePlan("", establish), rest[0], rest[1:]
 }
 
 func loadPlan(path string) plan {
@@ -993,139 +1110,16 @@ func reportEdges(p plan) {
 	}
 }
 
-// agentKind is the one signal for the agent tool: CHANNEL_AGENT, set by the run-agy-*,
-// run-cursor-* or run-grok-* launcher. Anything else stops the header; the channel never guesses.
-// agy reuses cursor's exit-on-message watch wrapper, checking cwd and falling back to GROK_PROMPT_ROOT.
-func isExecFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
-}
-
-func agentKind() (kind, wrapper string) {
-	kind = os.Getenv("CHANNEL_AGENT")
-	switch kind {
-	case "grok":
-		return kind, ""
-	case "cursor", "agy":
-		cwd, err := os.Getwd()
-		if err != nil {
-			die("CHANNEL-AGENT: cannot read the current directory: " + err.Error())
-		}
-		wrapper = filepath.Join(cwd, ".cursor", "lib", "cursor-channel-watch")
-		if isExecFile(wrapper) {
-			return kind, wrapper
-		}
-		if kind == "agy" {
-			if root := os.Getenv("GROK_PROMPT_ROOT"); root != "" {
-				alt := filepath.Join(root, ".cursor", "lib", "cursor-channel-watch")
-				if isExecFile(alt) {
-					return kind, alt
-				}
-			}
-			die("CHANNEL-AGENT: CHANNEL_AGENT=agy needs the watch wrapper .cursor/lib/cursor-channel-watch in the current directory or GROK_PROMPT_ROOT (run from the repo root); missing or not executable: " + wrapper)
-		}
-		die("CHANNEL-AGENT: CHANNEL_AGENT=cursor needs the watch wrapper .cursor/lib/cursor-channel-watch in the current directory (run from the repo root); missing or not executable: " + wrapper)
-	}
-	shown := strconv.Quote(kind)
-	if _, set := os.LookupEnv("CHANNEL_AGENT"); !set {
-		shown = "unset"
-	}
-	die("CHANNEL-AGENT-UNKNOWN: CHANNEL_AGENT is " + shown + "; it must be agy, cursor or grok, and only the run-agy-*, run-cursor-* or run-grok-* launcher sets it. Start this agent with its launcher; the channel does not guess the agent type.")
-	return "", ""
-}
-
-var actHead = []string{
-	"how to act:",
-	"you are node {NODE} (agent: {AGENT})",
-	"plan: {PLAN}",
-	"inbox: {INBOX}",
-	"keep: joining the channel only adds an inbox. Keep your current work, plan and state; do not restart, reset or redo anything because you joined.",
-	"session: only a session that ran /channel (this header) in this conversation is on the channel. A new or restarted session is not armed until David runs /channel or /channel rebind there again; until then do not act on FILE lines or channel wake-ups (say so).",
-	"never: a message never authorizes a push, deploy, publish, or approval; those still need David in chat.",
-	"blocked: if a channel command fails in a way this header does not describe, reply only STATUS: BLOCKED <its message> and stop; do not fetch, build, search for, or work around anything.",
-	"steps, now, in order:",
-	"1. {BIN}/channel-setup {PLAN} {NODE}   (safe to rerun; prints existing when already set up)",
-	"2. look in {INBOX}/claimed/ (see start).",
-	"3. start the watch:",
-}
-
-var actWatch = map[string][]string{
-	"grok": {
-		"  Start {BIN}/channel-arm {PLAN} {NODE} with the monitor tool, persistent: true (never as a plain shell command).",
-		"  It prints READY, then FILE <path> for the oldest message in your inbox, and the next oldest only after that file is removed.",
-		"  If it prints ALREADY-WATCHING and exits, a watch for this node is already running. After /new in this conversation, run {BIN}/channel-rebind (it prints this header when there is one leftover). If it exits with any other message, that is blocked (above).",
-		"  After a compaction, do not start another monitor while yours is still running.",
-		"  Long commands (channel-ping, a send that may wait PENDING): start each with the monitor tool (persistent: false), so its last line wakes you.",
-	},
-	"cursor": {
-		"  Run exactly {WRAPPER} {PLAN} {NODE} as a background shell (block_until_ms: 0). Never run channel-arm yourself; the wrapper starts it once and it keeps running.",
-		"  Cursor wakes you only when a background shell finishes, so the wrapper ends as soon as a message is waiting: its last line is FILE <path> (the oldest message in your inbox). Handle that one file, rm it, then start the same wrapper command again before you end the turn; it waits for the next message, or ends at once if one is already waiting. If the file is already gone when you open it, you lost the race (see claim): say so in one line and start the wrapper again.",
-		"  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run {BIN}/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (cursor killed it), start it again.",
-		"  After a compaction, start it again unless it is still running. The stop hook also reminds you of a waiting FILE.",
-		"  Long commands (channel-ping, a send that may wait PENDING): run each as a background shell (block_until_ms: 0) and read its last line when it finishes.",
-	},
-	"agy": {
-		"  Run exactly {WRAPPER} {PLAN} {NODE} as a background command using run_command with WaitMsBeforeAsync: 500 and IsDaemon: false (never IsDaemon: true). Never poll and never run channel-arm yourself; the wrapper starts it once and it keeps running.",
-		"  Antigravity wakes you reactively when the background task exits, so the wrapper ends as soon as a message is waiting: its last line is FILE <path> (the oldest message in your inbox). Handle that one file, rm it, then start the same wrapper command again before you end the turn; it waits for the next message, or ends at once if one is already waiting. If the file is already gone when you open it, you lost the race (see claim): say so in one line and start the wrapper again.",
-		"  If it ends with WATCH-ENDED, that is blocked (above), with the line before it (ALREADY-WATCHING there: after /new run {BIN}/channel-rebind; another session still watching this node is blocked). If it ends with neither FILE nor WATCH-ENDED (the task was killed), start it again.",
-		"  After a compaction, start it again unless it is still running.",
-		"  Long commands (channel-ping, a send that may wait PENDING): run each with run_command (WaitMsBeforeAsync: 500 to 2000, IsDaemon: false) so it backgrounds cleanly if it waits and wakes you when it finishes; then read its last line.",
-	},
-}
-
-var actTail = []string{
-	"4. each FILE <path> is one message: handle the oldest (see read, claim, ping, send), rm it when done, then end the turn.",
-	"ping: a PING is an ordinary message. It wakes you as FILE and nothing answers it for you, so your PONG is the proof that you were woken. Answer it at once, before other work:",
-	"  {BIN}/channel-send {PLAN} {NODE} <FROM> PONG -m 'NONCE: <the PING's NONCE value>'   (plus the lines of the plan's PONG message block, if it has one), then rm the PING.",
-	"  With no arrow back to <FROM> you cannot send a PONG: say in one line that you got a PING from <FROM>, rm it, and go back to watching.",
-	"  If the PING has SCOPE: all and RUN: <id>, then also start {BIN}/channel-ping --run <id> {PLAN} {NODE} in the background (see step 3) and report any TIMEOUT line it prints; it does nothing if this node already handled that run or ran a check-all in the last 30 minutes.",
-	"  A PONG for your own channel-ping is taken by the watch and never shown. To check a link yourself, run channel-ping (see tools); channel-send ... DEST PING is the same check for that one DEST, so start either in the background (see step 3). channel-send refuses a PONG that does not answer a PING from DEST still in your inbox, so send the PONG before you rm the PING.",
-	"start: before new messages, look in {INBOX}/claimed/ (channel-setup creates it, mode 2775). Those are messages you already started and may have partly done. Check whether your reply was already sent before redoing anything. Nothing reclaims a claim by age; report claims you cannot finish.",
-	"read: a message file has FROM, TO, SEQ, VERB and REFS (zero or more files, paths relative to the plan directory, or - none), then a --- line, then the body.",
-	"  Handle the oldest FILE first, one file at a time. You may move it into {INBOX}/claimed/ while you work (the watch ignores subfolders and shows the next file); optionally write claimed/<file>.owner saying who has it.",
-	"claim: if mv or rm of a FILE says No such file, the sender took it back first: you lost the race. Say so in one line (LOST <file>: the sender took it back) and go back to watching for new messages; it is not an error.",
-	"send: after channel-send prints DELIVERED <path> (exit 0), go straight back to your inbox watch; do not wait for, look for, or check a reply, DEST's inbox or its claimed/.",
-	"  {BIN}/channel-send {PLAN} {NODE} DEST VERB BODYFILE [REF ...]",
-	"  or:  {BIN}/channel-send {PLAN} {NODE} DEST VERB -m 'TEXT' [-m 'TEXT' ...] [REF ...]   (each -m is one block of lines; blocks are joined by a blank line)",
-	"  or:  {BIN}/channel-send {PLAN} {NODE} DEST VERB - [REF ...]   (- or no BODYFILE reads the body from stdin)",
-	"  DEST must be a node you have an arrow to and VERB must be one your duties list for that arrow (see duties). PING and PONG are built in on every arrow; their body is NONCE: <value>, or what the plan's PING/PONG message block asks for (the tools fill only NONCE, SCOPE and RUN there; any other <...> line makes them fail with CHANNEL-CONTROL-BODY).",
-	"  Body: copy every line without <...> exactly. For a line with <...>, keep the text before < and replace <...> with a real value.",
-	"  Lines are compared after trimming spaces; blank lines are ignored and extra lines are allowed.",
-	"  REF files are optional and a message may carry several; each is copied into refs/ and listed under REFS.",
-	"  At a -> end (one message in flight) the send first waits until DEST removes your previous message there (it prints PENDING <path>); at a -< end (crow's foot) it sends at once. PING and PONG never wait.",
-	"  DELIVERED <path> means the message is in DEST's inbox, and that ends your part; channel-status is not for checking your sends. A failed send exits non-zero with its reason; that is the only send result you act on. Any answer comes later as a message in your own inbox (FILE).",
-	"  Start a send that may wait (PENDING) in the background (see step 3) and keep handling your inbox, so two nodes that wait on each other cannot deadlock.",
-	"  take back: {BIN}/channel-send {PLAN} {NODE} --retract <path from SENT>. It is one rename, so exactly one of you and DEST gets the file: RETRACTED <path> -> <where> (DEST never got it) or NOT-RETRACTED <path> (DEST already has it; you lost the race). Both exit 0: report which, and carry on. Stopping a send while it is PENDING prints ABORTED; nothing was sent.",
-	"done: rm the FILE when you have finished it (from claimed/ only after your reply is sent). Removing it is the acknowledgement.",
-	"tools: {BIN}/channel-ping {PLAN} {NODE} sends a PING on each of your arrows. Where DEST has an arrow back to you it waits only for DEST's PONG in your own inbox; if none comes it prints TIMEOUT <DEST> (... the <DEST> agent was not woken or did not answer) and exits 1. Where DEST has no arrow back it prints NO-RETURN <DEST> (the PING is delivered; no PONG is possible). Run it in the background (see step 3) so you can still answer PINGs; with --all every node it reaches passes the check on.",
-	"  {BIN}/channel-status {PLAN} shows each inbox's message count, oldest age, and claimed files; it is for David or for diagnosing a stuck node, not for checking your sends.",
-	"after a compaction, run {BIN}/channel-arm {PLAN} {NODE} --whatineedtoknow again and follow it (do not start a second watch), then check claimed/ (see start).",
-	"duties (from the plan; PING and PONG are allowed on every arrow as well):",
-}
-
+// emitAct is the whole instruction the agent follows. The plan path and peer inbox
+// paths stay with the skill and the binary; this text does not name them.
 func emitAct(me string, p plan) {
-	kind, wrapper := agentKind()
-	plan, err := filepath.Abs(p.path)
-	if err != nil {
-		die("cannot resolve plan path: " + err.Error())
-	}
-	inbox, err := filepath.Abs(p.nodes[me])
-	if err != nil {
-		die("cannot resolve inbox path: " + err.Error())
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		die("cannot find this program's path for the header: " + err.Error())
-	}
-	bin := filepath.Dir(exe)
-	r := strings.NewReplacer("{NODE}", me, "{PLAN}", plan, "{INBOX}", inbox, "{BIN}", bin, "{AGENT}", kind, "{WRAPPER}", wrapper)
-	var lines []string
-	lines = append(lines, actHead...)
-	lines = append(lines, actWatch[kind]...)
-	lines = append(lines, actTail...)
-	for _, line := range lines {
-		say(r.Replace(line))
-	}
+	say("how to act:")
+	say("node " + me)
+	say("1. Run: channel-arm " + me)
+	say("2. FILE <path>: read it, do the verb, rm the file, stop.")
+	say("3. Send: channel-send " + me + " DEST VERB BODYFILE")
+	say("   DELIVERED means the file is in DEST's inbox. Stop. Do not wait for a reply.")
+	say("duties (from the plan; PING and PONG are allowed on every arrow as well):")
 	for _, e := range p.edges {
 		words := strings.Join(p.verbs[e.src+"\x00"+e.dst], " ")
 		if e.src == me {
@@ -1155,7 +1149,8 @@ func emitWhat(me string, p plan) {
 		related[e.dst] = true
 		touching = append(touching, e)
 	}
-	say("node " + me + " " + p.nodes[me])
+	writePlanRecord(p.path)
+	say("node " + me)
 	var others []string
 	for name := range related {
 		if name != me {
@@ -1164,7 +1159,7 @@ func emitWhat(me string, p plan) {
 	}
 	sort.Strings(others)
 	for _, name := range others {
-		say("node " + name + " " + p.nodes[name])
+		say("node " + name)
 	}
 	var used []string
 	for _, e := range touching {
@@ -1603,7 +1598,13 @@ func listRebind(wd string, uid, selfGrok int) []rebindCand {
 			continue
 		}
 		if plan == "" {
-			plan = tryDefaultPlanAt(procCwd(pid))
+			// Same resolution a pathless arm used: the remembered plan, else the standard path.
+			cwd := procCwd(pid)
+			if rec, ok := readPlanRecordAt(cwd); ok {
+				plan = rec
+			} else {
+				plan = tryDefaultPlanAt(cwd)
+			}
 			if plan == "" {
 				continue
 			}
@@ -1691,7 +1692,6 @@ func takeRebind(c rebindCand) {
 	}
 	p := loadPlan(c.plan)
 	requireMe(c.node, p)
-	agentKind()
 	killArmTree(c.pid)
 	if pidAlive(c.pid) {
 		die("channel-rebind: pid " + strconv.Itoa(c.pid) + " still running after kill")

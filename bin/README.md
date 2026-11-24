@@ -2,26 +2,20 @@
 
 `channel` is the program. `channel-setup`, `channel-arm`, `channel-send`, `channel-ping`, `channel-status`, and `channel-rebind` are symlinks to it. The name selects the mode. `channel` with no mode flags prints help and exits. `--setup`, `--arm`, `--send`, `--ping`, `--status`, and `--rebind` select the mode when the name is `channel`. The same layout exists for the shell script here and for the Go binary in [../go](../go/).
 
-Each command takes the plan file and a bare node name. `FILE` may be omitted on setup, arm, ping, and status: it is `$git-toplevel/sandbox/connect/<git-branch>/config.diag`. `channel-send` still needs FILE. Options follow the `getopt_long` rules: `-n` and `--whatineedtoknow` may sit before, among, or after those arguments. `--` ends the options. A name and a different mode flag is an error.
+Each command takes an optional plan file and a bare node name. An explicit `FILE` is a path (`/` in it, or a name ending in `.diag`). With no `FILE`, the command uses the plan remembered for this worktree, or `$git-toplevel/sandbox/connect/<git-branch>/config.diag` when nothing is remembered. `--whatineedtoknow` with no `FILE` remembers that standard path. An explicit `FILE` is remembered. The skill passes the path; the agent does not. Options follow the `getopt_long` rules: `-n` and `--whatineedtoknow` may sit before, among, or after those arguments. `--` ends the options. A name and a different mode flag is an error.
 
 | Script | When |
 |---|---|
 | `channel-setup [FILE] NODE [-n\|--dry-run] [--whatineedtoknow]` | Once per node, by a human. Creates that node's inbox, `inbox/claimed/`, and a `refs/` directory next to the plan file, all mode 2775 (setgid, group-writable, no sticky bit). Safe to rerun: on an existing node it prints `node NODE inbox PATH existing`, exits 0, creates `claimed/` if it is missing, and changes nothing else, so a skill can call it whenever the inbox is missing. `-n` checks the plan, prints the directed edges, and creates nothing. |
 | `channel-arm [FILE] NODE [--whatineedtoknow]` | The receiver leaves this running. It prints `READY`, then `FILE <path>` for the oldest message in that inbox. When that file is removed, it prints the new oldest. It does not print a newer file while an older one is still there. |
-| `channel-send FILE NODE DEST VERB [BODYFILE\|-\|-m TEXT ...] [REF ...] [--whatineedtoknow]`<br>`channel-send FILE NODE --retract MESSAGE` | The sender. The body comes from BODYFILE, from stdin (`-` or no body argument), or from `-m TEXT` (repeatable like git; each `-m` is one block of lines, blocks joined by a blank line; with `-m`, every positional after VERB is a REF). A message may carry several REF files. Checks `VERB` is allowed on that arrow and that the body matches the message block. Copies refs into `refs/`, then renames the message into the destination inbox. On a `->` arrow it waits (`PENDING`) until this sender's previous file there is removed; on a `-<` arrow it sends at once. The destination inbox has to exist already. It ends with `DELIVERED PATH` once the file is in the destination inbox; see Send and retract. `--retract` takes a sent message back. `--timeout` is only for `DEST PING`. |
+| `channel-send [FILE] NODE DEST VERB [BODYFILE\|-\|-m TEXT ...] [REF ...] [--whatineedtoknow]`<br>`channel-send [FILE] NODE --retract MESSAGE` | The sender. The body comes from BODYFILE, from stdin (`-` or no body argument), or from `-m TEXT` (repeatable like git; each `-m` is one block of lines, blocks joined by a blank line; with `-m`, every positional after VERB is a REF). A message may carry several REF files. Checks `VERB` is allowed on that arrow and that the body matches the message block. Copies refs into `refs/`, then renames the message into the destination inbox. On a `->` arrow it waits (`PENDING`) until this sender's previous file there is removed; on a `-<` arrow it sends at once. The destination inbox has to exist already. It ends with `DELIVERED PATH` once the file is in the destination inbox; see Send and retract. `--retract` takes a sent message back. `--timeout` is only for `DEST PING`. |
 | `channel-ping [FILE] NODE [--all [--every MIN]] [--run ID] [--timeout SEC]` | Connectivity test. Sends a built-in PING on every arrow out of NODE. Where DEST has an arrow back it waits only for the PONG and prints `PONG DEST 0.2s` or `TIMEOUT DEST (...)` (exit 1). Where DEST has no arrow back no PONG is possible: it prints `NO-RETURN DEST (the PING is delivered; ...)` and does not wait. An explicit ping is never rate-limited. `--all` starts a check-all run that spreads over every link (see [Check-all](#check-all-links)); `--run ID` is how a receiving node joins a run. `--timeout` defaults to 300s (env `CHANNEL_PING_TIMEOUT`). |
 | `channel-status [FILE]` | One line per node: `node NAME INBOX messages N [oldest AGEs] claimed M`, then `  claimed FILE AGEs [owner=...]` for each claimed file. An inbox it cannot read prints `no permission` (or `missing`). |
-| `channel-rebind [--pid PID]` | After `/new`, take back this worktree's leftover `channel-arm`. Same user, cwd or argv under `$PWD`, and either no grok ancestor or the same grok process that is running rebind (a watch bound to a different grok is left alone). No leftover: `REBIND-NONE`. Several: `REBIND-CHOOSE` then `pid=N plan=PATH node=NAME` lines (nothing is killed). One leftover, or `--pid` of one of those lines: kill that process group and print the `--whatineedtoknow` header. Pending `channel-send` processes are left running. |
+| `channel-rebind [--pid PID]` | After `/new`, take back this worktree's leftover `channel-arm`. Same user, cwd or argv under `$PWD`, and either no grok ancestor or the same grok process that is running rebind (a watch bound to a different grok is left alone). No leftover: `REBIND-NONE`. Several: `REBIND-CHOOSE` then `pid=N plan=PATH node=NAME` lines (nothing is killed). One leftover, or `--pid` of one of those lines: kill that process group and print the `--whatineedtoknow` header. A watch started with no plan file is the plan remembered for its worktree, or the standard path when nothing is remembered; printing the header remembers that plan. Pending `channel-send` processes are left running. |
 
-`--whatineedtoknow` starts with a "how to act" header filled in for that node: the absolute plan and inbox paths, the exact `channel-arm` watch and `channel-send` commands (the running binary's siblings), what goes in the body file, handling the oldest file first, and removing a file from the inbox when done. Then it prints the nodes this one talks to and the `message` blocks on those arrows, and exits. A bot needs nothing beyond that output. It does not create directories, send, or watch. Run it on `channel-arm` after a start or a compact. The flag is on all three so the dump is not a fourth command.
+`--whatineedtoknow` prints a short "how to act" header for that node, then the nodes it talks to (names only, no inbox paths) and the `message` blocks on those arrows, and exits. The header does not contain the plan path, an inbox path, or which agent tool is listening. It says to run `channel-arm NODE`, to read each `FILE <path>`, do that verb, and remove the file, and to send with `channel-send NODE DEST VERB BODYFILE`. `DELIVERED` ends the send. The plan path is input to the skill, which passes it or leaves it off; the binary remembers it for this worktree. It does not create directories, send, or watch. Run it on `channel-arm` after a start or a compact. The flag is on setup, arm, and send so the dump is not a fourth command.
 
-The header is the agent's whole instruction set and is written for one agent tool, named by `CHANNEL_AGENT` (the launcher sets it; there is no other signal and no guessing):
-
-- `grok`: start `channel-arm PLAN NODE` with the monitor tool (`persistent: true`).
-- `cursor`: run `.cursor/lib/cursor-channel-watch PLAN NODE` (must exist under the current directory, the repo root) as a background shell that wakes on `^FILE `.
-- `agy`: reuse `.cursor/lib/cursor-channel-watch PLAN NODE` (under the current directory, or `GROK_PROMPT_ROOT` as fallback) via `run_command` (`WaitMsBeforeAsync: 500`, `IsDaemon: false`); Antigravity wakes the session reactively when the background task exits with `FILE <path>`.
-
-Unset or any other value: `--whatineedtoknow` prints `CHANNEL-AGENT-UNKNOWN: ...` on stderr, nothing on stdout, and exits 1. The header also lists the node's duties (verbs it may send and receive on each arrow, each labelled with what the arrow means for this node, e.g. `one in flight: channel-send waits (PENDING) ...; DELIVERED ends your part` or `sends at once; DELIVERED ends your part`; the arrow lines after it print the diag mark, `->` or `-<`), says to answer PING itself, to keep its current work, that a fresh session needs an explicit `/channel`, that a message never authorizes push or deploy, how to report BLOCKED, to run sends that may wait (`PENDING`) in the background so two waiting senders cannot deadlock, that after `DELIVERED` the agent goes straight back to its inbox watch (no waiting for a reply, never checking DEST's inbox or `claimed/`), and that a claim that fails because the sender took the file back is a lost race: say so and keep watching.
+The header then lists the node's duties (verbs it may send and receive on each arrow, each labelled with what the arrow means for this node). The arrow lines after it print the diag mark, `->` or `-<`. PING and PONG are allowed on every arrow. How a watch is started for a given tool (a long-lived monitor, or a wrapper that exits with `FILE`) is the binary's and the skill's, not a choice the header asks the agent to make.
 
 The receiver removes a finished message with `rm` of that one path. There is no `channel-finish`.
 
@@ -157,13 +151,15 @@ On a start or after a compaction, a node first reviews `inbox/claimed/`: those a
 channel — one inbox directory per agent
 
 With no mode, this prints help and exits.
-Omitted FILE (setup, arm, ping, status) is
-$git-toplevel/sandbox/connect/<git-branch>/config.diag. Send still needs FILE.
+Omitted FILE is the plan remembered for this worktree, or
+$git-toplevel/sandbox/connect/<git-branch>/config.diag when nothing is remembered.
+--whatineedtoknow with no FILE remembers the standard path. An explicit FILE
+is remembered. The agent is not given the path.
 
   channel --setup [FILE] NODE [-n|--dry-run] [--whatineedtoknow]
   channel --arm   [FILE] NODE [--whatineedtoknow]
-  channel --send  FILE NODE DEST VERB [BODYFILE|-|-m TEXT ...] [REF ...] [--timeout SEC] [--whatineedtoknow]
-  channel --send  FILE NODE --retract MESSAGE
+  channel --send  [FILE] NODE DEST VERB [BODYFILE|-|-m TEXT ...] [REF ...] [--timeout SEC] [--whatineedtoknow]
+  channel --send  [FILE] NODE --retract MESSAGE
   channel --ping  [FILE] NODE [--all [--every MIN]] [--timeout SEC]
   channel --status [FILE]
   channel --rebind [--pid PID]
@@ -173,8 +169,8 @@ are names for this same program.
 The name selects the mode, so those forms do not need --setup, --arm, --send, or --rebind.
 
 -n, --dry-run       check the plan and create nothing (setup only)
---whatineedtoknow   print how to act (paths, watch/send commands, body rules), then
-                    the nodes and messages this node uses, then exit
+--whatineedtoknow   print how to act (no plan path), then the nodes and
+                    messages this node uses, then exit
 --pid PID           rebind: take this leftover watch (required if several)
 -h, --help          print this help
 

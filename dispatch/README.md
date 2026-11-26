@@ -5,6 +5,7 @@
 ```
 dispatch -d DIAG -r executor|reviewer|tester -l HOOK            # watch the node's inbox
 dispatch -d DIAG -r executor -l HOOK --once                      # handle the oldest message, exit
+dispatch -d DIAG -r executor -l HOOK -k                          # watch; first redo what a cut-off run left claimed
 dispatch -d DIAG -r executor -l HOOK -p PLAN [-f STEP]           # one job, no channel
 dispatch -d DIAG -r reviewer -l HOOK -p PLAN -R A..B             # one review, no channel
 dispatch ... -n                                                  # dry run: settings + first launch

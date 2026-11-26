@@ -2,7 +2,8 @@
 # End-to-end test of dispatch/dispatch with a scripted fake agent and two real dispatcher
 # processes on a scratch diag: a coder (executor, watch mode) and a reviewer (watch mode)
 # talking over the channel (bin/channel). The test plays the planner. No real agent runs.
-# Cases: review FAIL -> fix -> PASS over the channel; an unrelated message queued during the
+# Cases: a run cut off mid-job (SIGHUP to its process group, as when the terminal closes) and
+# -k/--redo-claimed on restart, for the executor and a reviewer node; review FAIL -> fix -> PASS over the channel; an unrelated message queued during the
 # wait; review timeout; STOP during the wait; a session that ends not done (one retry, then
 # FAILURE); review cycles: fewer problems pass later, same/more problems or 3 FAILs go back to the
 # planner with the full review history; the tree is never reset (the builds tag only moves on).
@@ -44,8 +45,10 @@ if [[ "$rules" == *"Role: reviewer"* ]]; then
   esac
 else
   line=$(head -1 "$S/execs" 2>/dev/null || echo SUCCESS); sed -i '1d' "$S/execs" 2>/dev/null || :
-  kind=original; grep -q 'Fix the issues in' "$pf" && kind=fix; grep -q 'Finish ' "$pf" && kind=retry
+  kind=original; grep -q 'Fix the issues in' "$pf" && kind=fix; grep -q 'Finish ' "$pf" && kind=retry; grep -q 'was cut off' "$pf" && kind=redo
   echo "exec $kind effort=${eff:-none} $line" >>"$S/agent.log"
+  # HANG: commit part of the work, then hang until the terminal goes away (SIGHUP)
+  if [[ "$line" == HANG ]]; then date +%s%N >>a.txt; git add a.txt; git commit -qm "fake partial"; echo "exec hung" >>"$S/agent.log"; sleep 60; fi
   if [[ "$line" == FAILURE ]]; then t="could not\nSTATUS: FAILURE build red"
   else date +%s%N >>a.txt; git add a.txt; git commit -qm "fake $kind"; git tag -f builds >/dev/null; t="done\nSTATUS: SUCCESS"; fi
 fi
@@ -356,6 +359,61 @@ check "antigravity backend: without a model, --effort is passed" '[[ $rc == 0 ]]
 check "fake agy rejects the old order (--print then a flag) as agy does" '[[ $rc == 2 ]] && grep -q "took \"--dangerously-skip-permissions\" as its prompt" "$T/agy-old.err"'
 "$T/fakeagy" --model "Gemini 3.8 Flash (Low)" --effort low --print="p" 2>"$T/agy-eff.err" && rc=0 || rc=$?
 check "fake agy rejects --effort beside --model as agy does" '[[ $rc == 1 ]] && grep -q "effort is not supported for model" "$T/agy-eff.err"'
+
+# 11. -k/--redo-claimed: a dispatcher cut off mid-job (SIGHUP to its process group, as when its
+# terminal closes) leaves the message in inbox/claimed/; a restart without -k only lists it, a
+# restart with -k redoes it once the watch is READY, and the review covers the cut-off commits.
+stop_role coder; stop_role reviewer
+start reviewer reviewer; sleep 1
+# start_hup NAME ROLE [ARGS]: a dispatcher in its own session, as a terminal would run it
+start_hup() {
+  local -a extra=(-N "$1"); [[ "$2" == executor ]] && extra=("${CODER[@]}")
+  ( cd "$W" && exec setsid "$D" -d "$C/config.diag" -r "$2" "${COMMON[@]}" "${extra[@]}" "${@:3}" ) >>"$T/$1.log" 2>&1 &
+  PIDS+=("$!"); eval "PID_$1=$!"
+}
+hup() { local v="PID_$1" g; g=$(ps -o pgid= -p "${!v}" | tr -d ' '); kill -HUP -- "-$g"; wait "${!v}" || :; }
+wait_for() { local i; for ((i = 0; i < $2 * 5; i++)); do grep -q "$1" "$3" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
+reset_case; printf 'HANG\nSUCCESS\n' >"$T/execs"; printf 'PASS\n' >"$T/reviews"
+h0=$(git -C "$W" rev-parse HEAD)
+start_hup coder executor; sleep 1; implement
+wait_for "^exec hung" 20 "$T/agent.log" || :
+hup coder
+CL=$(ls "$C/nodes/coder/inbox/claimed/")
+check "cut off mid-job: the message stays in claimed/, the partial commit stays, no reply" '[[ $(wc -l <<<"$CL") == 1 && -n "$CL" ]] && [[ $(git -C "$W" rev-list --count "$h0..HEAD") == 1 ]] && ! ls "$C/nodes/planner/inbox/"*.md >/dev/null 2>&1'
+: >"$T/coder.log"; start_hup coder executor; sleep 1.5; stop_role coder
+check "restart without -k: listed, not redone" 'grep -q "they are not redone (pass -k/--redo-claimed to redo them)" "$T/coder.log" && grep -qxF "$CL" "$T/coder.log" && [[ -f "$C/nodes/coder/inbox/claimed/$CL" ]] && [[ $(count "^exec original" "$T/agent.log") == 1 ]] && [[ $(count "^exec" "$T/agent.log") == 2 ]]'
+out=$(cd "$W" && "$D" -n -k -d "$C/config.diag" -r executor "${COMMON[@]}" "${CODER[@]}" 2>&1) && rc=0 || rc=$?
+check "-n -k: the dry run names the claimed message it would redo" '[[ $rc == 0 ]] && grep -q "DRY-RUN would redo claimed $CL" <<<"$out" && [[ -f "$C/nodes/coder/inbox/claimed/$CL" ]]'
+out=$(cd "$W" && "$D" -k --once -d "$C/config.diag" -r executor "${COMMON[@]}" "${CODER[@]}" 2>&1) && rc=0 || rc=$?
+check "-k with --once is refused (only the watch proves no other dispatcher serves the node)" '[[ $rc == 2 ]] && grep -q "redo-claimed is for watch mode" <<<"$out"'
+"$D" -h | grep -q -- "-k, --redo-claimed" && ok "-k/--redo-claimed is listed in -h" || bad "-k/--redo-claimed is listed in -h"
+: >"$T/coder.log"; start_hup coder executor -k
+f=$(wait_reply COMPLETE 30 || :)
+J=$(ls -td "$C"/dispatch/coder/*-IMPLEMENT* | head -1)
+check "restart with -k: redone after READY, COMPLETE to the planner, claimed/ empty" '[[ -n "$f" ]] && grep -q "REDO claimed $CL" "$T/coder.log" && [[ $(grep -n "^.* READY$" "$T/coder.log" | head -1 | cut -d: -f1) -lt $(grep -n "REDO claimed" "$T/coder.log" | cut -d: -f1) ]] && [[ -z "$(ls -A "$C/nodes/coder/inbox/claimed")" ]]'
+check "redo: one finish session told about the cut-off run, at normal effort" 'grep -q "^exec redo effort=none SUCCESS" "$T/agent.log" && grep -q "Read the rules. Finish $T/plan.md. An earlier dispatcher run was cut off before it finished; the commits since $h0 may already hold part of the work" "$J/r1-executor/prompt.txt"'
+check "redo: the review range starts at the HEAD the cut-off job recorded" 'grep -q "^recorded_head=$h0$" "$J/job.txt" && grep -q "^redo_of=" "$J/job.txt" && grep -q "RESULT complete range $h0\.\." "$T/coder.log" && grep -q "RANGE: $h0\.\." "$C"/dispatch/reviewer/*/message.txt'
+stop_role coder
+# a claimed IMPLEMENT with no job record (cut off between the claim and its job dir): BLOCKED, not guessed
+reset_case
+"$CH" --send "$C/config.diag" planner coder IMPLEMENT -m "ACTION: IMPLEMENT" -m "PLAN: $T/plan.md" -m "FROM-STEP: 2" >/dev/null
+m=$(ls "$C/nodes/coder/inbox/"*.md | head -1); mkdir -p "$C/nodes/coder/inbox/claimed"; mv -- "$m" "$C/nodes/coder/inbox/claimed/"
+start_hup coder executor -k
+f=$(wait_reply BLOCKED 20 || :)
+check "redo without an earlier job record: BLOCKED to the planner, no agent run" '[[ -n "$f" ]] && grep -q "no earlier job with this message" "$f" && [[ $(count "^exec" "$T/agent.log") == 0 ]] && [[ -z "$(ls -A "$C/nodes/coder/inbox/claimed")" ]]'
+stop_role coder
+# a reviewer node cut off mid-review redoes the review and replies to the requester
+reset_case; printf 'SLEEP 60\n' >"$T/reviews"
+stop_role reviewer; start_hup reviewer reviewer; sleep 1
+"$CH" --send "$C/config.diag" coder reviewer REVIEW -m "ACTION: REVIEW" -m "PLAN: $T/plan.md" -m "RANGE: $h0..HEAD" -m "ROUND: 1" -m "REF: redo-test" >/dev/null
+wait_for "^review SLEEP" 20 "$T/agent.log" || :
+hup reviewer
+check "reviewer cut off mid-review: REVIEW left in claimed/" '[[ -n "$(ls -A "$C/nodes/reviewer/inbox/claimed")" ]]'
+rm -f "$C/nodes/coder/inbox/"*.md
+start_hup reviewer reviewer -k
+for i in $(seq 50); do grep -lqs "^REF: redo-test" "$C/nodes/coder/inbox/"*.md && break; sleep 0.2; done
+check "reviewer restart with -k: review redone, REVIEW-PASS with the same REF to the coder" 'grep -ls "^VERB: REVIEW-PASS" "$C/nodes/coder/inbox/"*.md | xargs -r grep -l "^REF: redo-test" | grep -q . && [[ -z "$(ls -A "$C/nodes/reviewer/inbox/claimed")" ]]'
+stop_role reviewer; rm -f "$C/nodes/coder/inbox/"*.md
 
 printf '%s\n' "dispatch: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]

@@ -28,6 +28,7 @@ dispatch -d DIAG -r ROLE [-l HOOK] [options]
 | `-f, --from-step STEP` | executor start step (default: the beginning) |
 | `-R, --range A..B` | commit range for a direct reviewer/tester job |
 | `-1, --once` | handle the oldest inbox message, then exit |
+| `-k, --redo-claimed` | watch mode: first redo the messages a cut-off run left in `inbox/claimed/` (see Restart) |
 | `-N, --node NAME` | node this process serves (required to watch) |
 | `-C, --worktree DIR` | git worktree the agent works in (default: toplevel of `$PWD`) |
 | `-b, --backend NAME` | `grok-build` (default), `cursor`, `antigravity`, `grokbot-webhook` |
@@ -112,7 +113,12 @@ A message with `PLAN:` and `RANGE:` gets one read-only review. The reply goes to
 
 ### Restart
 
-On start the dispatcher lists anything left in `inbox/claimed/` and does not redo it. Someone decides; `channel-status` shows the ages.
+A message stays in `inbox/claimed/` until its reply is sent, so a dispatcher that is cut off mid-job (terminal closed, killed, machine restarted) leaves it there. On start the dispatcher lists anything in `inbox/claimed/`. Without `-k` it does not redo it (someone decides; `channel-status` shows the ages). With `-k, --redo-claimed` it redoes each one, oldest first, as soon as `channel-arm` says `READY` and before any new message: READY means no other watch holds the node, so the run that claimed it is gone. `-k` is for watch mode only (not with `-p` or `--once`, which have no such check).
+
+- Reviewer / tester: the review is run again and the reply goes to the requester with the request's `REF`, as before.
+- Executor `IMPLEMENT` / `RESUME`: the newest job directory in the log dir whose `message.txt` is the same message gives the HEAD that job recorded. The first session is told `Read the rules. Finish PLAN [from step N]. An earlier dispatcher run was cut off before it finished; the commits since RECORDED may already hold part of the work (its logs: JOB).` and every review covers `RECORDED..HEAD`, so commits the cut-off run made are reviewed too. The new job's `job.txt` has `redo_of=JOB`. With no such job (cut off between the claim and its job directory, or logs removed), or when the recorded HEAD is no longer an ancestor of HEAD, the reply is BLOCKED saying why; nothing is guessed.
+- A message left claimed because its reply could not be sent, or because the diag has no reply verb, is also redone (the job runs again) on every start with `-k`.
+- An agent the cut-off run started may still be running when the parent dies without a signal reaching it (the terminal's hangup normally ends the whole process group); check before restarting with `-k` if in doubt.
 
 ## Files per job
 

@@ -28,6 +28,9 @@ Job:
   -f, --from-step STEP     executor: step to start from (default: the beginning)
   -R, --range A..B         reviewer/tester: commit range to review
   -1, --once               handle the oldest inbox message, then exit
+  -k, --redo-claimed       watch mode: first redo the messages left in inbox/claimed/ by a
+                           run that ended before replying (terminal closed, killed), oldest
+                           first, once channel-arm says READY (no other watch on the node)
   -N, --node NAME          channel node this process serves (needed to watch)
   -C, --worktree DIR       git worktree the agent works in (default: toplevel of $PWD)
 
@@ -76,12 +79,12 @@ U
 }
 
 # ---------------------------------------------------------------- options
-ROLE=""; DIAG=""; PLAN=""; FROM_STEP=""; RANGE_ARG=""; ONCE=0
+ROLE=""; DIAG=""; PLAN=""; FROM_STEP=""; RANGE_ARG=""; ONCE=0; REDO_CLAIMED=0
 DRY=0; VERBOSE=0; WORKTREE=""; REVIEW_LAUNCH=""; LOG_DIR=""
 DONE_TAG=""; RETRY_EFFORT=""; FAILURE_LOG_DIR=""; REVIEW_TIMEOUT=3600; AGENT_BIN=""
 REVIEW_VERB=REVIEW
-parsed=$(getopt -n "$PROG" -o d:r:l:p:f:R:1N:C:b:m:e:t:T:u:w:c:L:nvh \
-  -l diag:,role:,launch:,plan:,from-step:,range:,once,node:,worktree:,backend:,model:,effort:,max-turns:,timeout:,rules:,review-launch:,channel:,log-dir:,dry-run,verbose,help \
+parsed=$(getopt -n "$PROG" -o d:r:l:p:f:R:1kN:C:b:m:e:t:T:u:w:c:L:nvh \
+  -l diag:,role:,launch:,plan:,from-step:,range:,once,redo-claimed,node:,worktree:,backend:,model:,effort:,max-turns:,timeout:,rules:,review-launch:,channel:,log-dir:,dry-run,verbose,help \
   -l agent-bin:,done-tag:,retry-effort:,failure-log-dir:,review-timeout: \
   -- "$@") || { echo "usage: dispatch -d DIAG -r ROLE [-l HOOK] [options]  (-h for help)" >&2; exit 2; }
 eval set -- "$parsed"
@@ -94,6 +97,7 @@ while true; do
     -f|--from-step) FROM_STEP="$2"; shift 2 ;;
     -R|--range) RANGE_ARG="$2"; shift 2 ;;
     -1|--once) ONCE=1; shift ;;
+    -k|--redo-claimed) REDO_CLAIMED=1; shift ;;
     -N|--node) CFG_CLI[node]="$2"; shift 2 ;;
     -C|--worktree) WORKTREE="$2"; shift 2 ;;
     -b|--backend) CFG_CLI[backend]="$2"; shift 2 ;;
@@ -129,6 +133,8 @@ case "$ROLE" in
 esac
 if [[ -n "$PLAN" ]]; then [[ -f "$PLAN" ]] || die "plan not found: $PLAN"; PLAN=$(readlink -f -- "$PLAN"); fi
 [[ -n "$PLAN" && $ONCE == 1 ]] && die "-p/--plan and -1/--once do not go together"
+# Only the watch proves (channel-arm READY) that no other dispatcher is still serving the node.
+[[ $REDO_CLAIMED == 1 && ( -n "$PLAN" || $ONCE == 1 ) ]] && die "-k/--redo-claimed is for watch mode (not with -p/--plan or -1/--once)"
 [[ -n "$RANGE_ARG" && "$ROLE" == executor ]] && die "-R/--range is for reviewer/tester"
 [[ -n "$PLAN" && "$ROLE" != executor && -z "$RANGE_ARG" ]] && die "$ROLE with -p/--plan needs -R/--range A..B"
 
@@ -438,14 +444,19 @@ blocking_reviews() {
 }
 
 # run_executor_job PLAN FROM_STEP JOBDIR -> J_KIND complete|failure|blocked|stopped, J_REASON
+# run_executor_job PLAN STEP JOB [BASE REDO-OF]: with BASE (the HEAD recorded by an interrupted
+# job for the same message, REDO-OF its job dir) the first session finishes that job and every
+# review covers BASE..HEAD, so commits the interrupted run made are reviewed too.
 run_executor_job() {
-  local plan="$1" step="${2:-the beginning}" job="$3" before round=0 cycle=0 retried=0
+  local plan="$1" step="${2:-the beginning}" job="$3" base="${4:-}" redo_of="${5:-}" before round=0 cycle=0 retried=0
   local from=""
   case "${2:-}" in ""|none|"the beginning"|beginning) ;; *) from=" from step $2" ;; esac
   local dir start add kind="original" verdict_file="" prev="" n hist fdir
   JOB_DIR="$job"; STOP_FILE=""
   before=$(git_head)
+  if [[ -n "$base" ]]; then before="$base"; kind=redo; fi
   printf 'plan=%s\nfrom_step=%s\nrecorded_head=%s\n' "$plan" "$step" "$before" >"$job/job.txt"
+  [[ -n "$redo_of" ]] && printf 'redo_of=%s\n' "$redo_of" >>"$job/job.txt"
   hist="$job/review-history.md"
   while true; do
     round=$((round + 1))
@@ -454,6 +465,7 @@ run_executor_job() {
     # The prompt is only the job; the role card (--rules) holds the contract.
     case "$kind" in
       original) say_prompt "$dir/prompt.txt" "Implement $plan$from." ;;
+      redo) say_prompt "$dir/prompt.txt" "Finish $plan$from. An earlier dispatcher run was cut off before it finished; the commits since $before may already hold part of the work (its logs: $redo_of)." ;;
       fix) say_prompt "$dir/prompt.txt" "Fix the issues in $verdict_file (review $cycle of $MAX_REVIEW_CYCLES of $before..HEAD against $plan)." ;;
       retry) EFFORT_OVERRIDE="$RETRY_EFFORT"
         say_prompt "$dir/prompt.txt" "Finish $plan$from. The previous session stopped without finishing; its last reply is $verdict_file." ;;
@@ -524,8 +536,10 @@ send_reply() {
   "$CHAN" --send "$DIAG" "$NODE" "$dest" "$verb" "$body"
 }
 
+# handle_message FILE [redo]: with redo, FILE is already in inbox/claimed/ (left by a run that
+# ended before replying) and is handled again as if it had just arrived.
 handle_message() {
-  local file="$1" base action job claimed kind verb want=""
+  local file="$1" redo="${2:-}" base action job claimed kind verb want="" prev="" base_head=""
   [[ -f "$file" ]] || { vlog "gone before it was handled: $file"; return 0; }
   parse_message "$file"
   base=$(basename -- "$file")
@@ -542,7 +556,7 @@ handle_message() {
     [[ $DRY == 1 ]] || rm -f -- "$file"
     return 0
   fi
-  if [[ $DRY == 1 ]]; then
+  if [[ $DRY == 1 || -n "$redo" ]]; then
     claimed="$file"
   else
     claimed="$INBOX/claimed/$base"; mkdir -p "$INBOX/claimed"; mv -- "$file" "$claimed"
@@ -550,16 +564,25 @@ handle_message() {
   job="$LOG_DIR/$(date +%Y%m%d-%H%M%S)-${action}"
   # two messages in one second must not share a job directory
   if [[ -e "$job" ]]; then local i=2; while [[ -e "$job-$i" ]]; do i=$((i + 1)); done; job="$job-$i"; fi
+  if [[ -n "$redo" ]]; then prev=$(earlier_job "$claimed"); fi
   mkdir -p "$job"; cp -- "$claimed" "$job/message.txt"
+  [[ -n "$redo" ]] && say "REDO claimed $base (earlier job: ${prev:-none found})"
   declare -gA F=([PLAN]="${MF[PLAN]:-none}" [RESPONDING-TO]="$claimed" [RANGE]="${MF[RANGE]:-none}"
                  [REF]="${MF[REF]:-none}" [ROUND]="${MF[ROUND]:-none}")
   if [[ "$ROLE" == executor ]]; then
     case "$action" in
       IMPLEMENT|RESUME)
+        if [[ -n "$redo" ]]; then
+          if [[ -n "$prev" && -f "$prev/job.txt" ]]; then base_head=$(sed -n 's/^recorded_head=//p' "$prev/job.txt" | head -1); fi
+        fi
         if [[ -z "${MF[PLAN]:-}" || ! -f "${MF[PLAN]}" ]]; then
           kind=blocked; J_REASON="plan not found: ${MF[PLAN]:-none}"
+        elif [[ -n "$redo" && -z "$base_head" ]]; then
+          kind=blocked; J_REASON="redo of claimed $base: no earlier job with this message and a recorded HEAD in $LOG_DIR, so what the cut-off run committed is unknown; not redone"
+        elif [[ -n "$redo" ]] && ! git -C "$WORKTREE" merge-base --is-ancestor "$base_head" HEAD; then
+          kind=blocked; J_REASON="redo of claimed $base: the HEAD recorded by $prev ($base_head) is not an ancestor of HEAD; not redone"
         else
-          run_executor_job "${MF[PLAN]}" "${MF[FROM-STEP]:-}" "$job"; kind="$J_KIND"
+          run_executor_job "${MF[PLAN]}" "${MF[FROM-STEP]:-}" "$job" "$base_head" "$prev"; kind="$J_KIND"
         fi ;;
       PROVIDE-EVIDENCE)
         local dir="$job/r1-evidence"; mkdir -p "$dir"
@@ -609,6 +632,25 @@ oldest_message() {
   find "$INBOX" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | head -1 | cut -d' ' -f2-
 }
 
+# claimed_messages: the files in inbox/claimed/, oldest first (a claim keeps the file's mtime)
+claimed_messages() {
+  [[ -d "$INBOX/claimed" ]] || return 0
+  find "$INBOX/claimed" -maxdepth 1 -type f -printf '%T@ %p\n' | sort -n | cut -d' ' -f2-
+}
+
+# earlier_job FILE: the newest job dir in LOG_DIR whose message.txt is FILE's content
+earlier_job() {
+  local d
+  while IFS= read -r d; do
+    if cmp -s -- "$1" "$d/message.txt"; then printf '%s\n' "$d"; return 0; fi
+  done < <(find "$LOG_DIR" -mindepth 2 -maxdepth 2 -name message.txt -printf '%T@ %h\n' | sort -rn | cut -d' ' -f2-)
+}
+
+redo_claimed() {
+  local f
+  while IFS= read -r f; do handle_message "$f" redo || true; done < <(claimed_messages)
+}
+
 # ------------------------------------------------------------------- main
 show_settings
 
@@ -626,7 +668,11 @@ fi
 
 [[ -d "$INBOX" ]] || die "inbox $INBOX does not exist; run: channel-setup $DIAG $NODE"
 if compgen -G "$INBOX/claimed/*" >/dev/null; then
-  say "WARNING $INBOX/claimed/ holds messages from an earlier run; they are not redone automatically:"
+  if [[ $REDO_CLAIMED == 1 ]]; then
+    say "REDO-CLAIMED $INBOX/claimed/ holds messages from an earlier run; they are redone first, once the watch is READY:"
+  else
+    say "WARNING $INBOX/claimed/ holds messages from an earlier run; they are not redone (pass -k/--redo-claimed to redo them):"
+  fi
   ls -1 "$INBOX/claimed/"
 fi
 
@@ -640,6 +686,7 @@ fi
 
 if [[ $DRY == 1 ]]; then
   say "DRY-RUN would watch: $CHAN --arm $DIAG $NODE"
+  if [[ $REDO_CLAIMED == 1 ]]; then claimed_messages | while IFS= read -r f; do say "DRY-RUN would redo claimed $(basename -- "$f")"; done; fi
   f=$(oldest_message); [[ -n "$f" ]] && { say "DRY-RUN oldest message:"; handle_message "$f" || true; }
   exit 0
 fi
@@ -651,7 +698,7 @@ stop_watch() { if kill -0 "$WATCH_PID" 2>/dev/null; then kill "$WATCH_PID"; fi; 
 trap stop_watch EXIT
 while IFS= read -r line <&"${ARM[0]}"; do
   case "$line" in
-    READY) say "READY" ;;
+    READY) say "READY"; if [[ $REDO_CLAIMED == 1 ]]; then redo_claimed; fi ;;
     ALREADY-WATCHING*) say "$line"; die "another watch holds node $NODE; not starting a second one" ;;
     FILE\ *) handle_message "${line#FILE }" || true ;;
     *) vlog "arm: $line" ;;

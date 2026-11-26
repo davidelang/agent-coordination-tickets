@@ -391,7 +391,7 @@ check "-k with --once is refused (only the watch proves no other dispatcher serv
 f=$(wait_reply COMPLETE 30 || :)
 J=$(ls -td "$C"/dispatch/coder/*-IMPLEMENT* | head -1)
 check "restart with -k: redone after READY, COMPLETE to the planner, claimed/ empty" '[[ -n "$f" ]] && grep -q "REDO claimed $CL" "$T/coder.log" && [[ $(grep -n "^.* READY$" "$T/coder.log" | head -1 | cut -d: -f1) -lt $(grep -n "REDO claimed" "$T/coder.log" | cut -d: -f1) ]] && [[ -z "$(ls -A "$C/nodes/coder/inbox/claimed")" ]]'
-check "redo: one finish session told about the cut-off run, at normal effort" 'grep -q "^exec redo effort=none SUCCESS" "$T/agent.log" && grep -q "Read the rules. Finish $T/plan.md. An earlier dispatcher run was cut off before it finished; the commits since $h0 may already hold part of the work" "$J/r1-executor/prompt.txt"'
+check "redo: one finish session told about the cut-off run, at normal effort" 'grep -q "^exec redo effort=none SUCCESS" "$T/agent.log" && grep -q "Read the rules. Finish $T/plan.md. An earlier dispatcher run was cut off before it finished; the commits since $h0 may already hold part of the work" "$J/r1-executor/prompt.txt" && grep -q "a build or test it started may still be running.$" "$J/r1-executor/prompt.txt"'
 check "redo: the review range starts at the HEAD the cut-off job recorded" 'grep -q "^recorded_head=$h0$" "$J/job.txt" && grep -q "^redo_of=" "$J/job.txt" && grep -q "RESULT complete range $h0\.\." "$T/coder.log" && grep -q "RANGE: $h0\.\." "$C"/dispatch/reviewer/*/message.txt'
 stop_role coder
 # a claimed IMPLEMENT with no job record (cut off between the claim and its job dir): BLOCKED, not guessed

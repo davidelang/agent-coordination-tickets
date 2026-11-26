@@ -465,7 +465,7 @@ run_executor_job() {
     # The prompt is only the job; the role card (--rules) holds the contract.
     case "$kind" in
       original) say_prompt "$dir/prompt.txt" "Implement $plan$from." ;;
-      redo) say_prompt "$dir/prompt.txt" "Finish $plan$from. An earlier dispatcher run was cut off before it finished; the commits since $before may already hold part of the work (its logs: $redo_of)." ;;
+      redo) say_prompt "$dir/prompt.txt" "Finish $plan$from. An earlier dispatcher run was cut off before it finished; the commits since $before may already hold part of the work (its logs: $redo_of), and a build or test it started may still be running." ;;
       fix) say_prompt "$dir/prompt.txt" "Fix the issues in $verdict_file (review $cycle of $MAX_REVIEW_CYCLES of $before..HEAD against $plan)." ;;
       retry) EFFORT_OVERRIDE="$RETRY_EFFORT"
         say_prompt "$dir/prompt.txt" "Finish $plan$from. The previous session stopped without finishing; its last reply is $verdict_file." ;;

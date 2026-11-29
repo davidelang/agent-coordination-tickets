@@ -674,7 +674,7 @@ def report_edges(plan_path, edges):
 
 
 # How the duties and arrows read in --whatineedtoknow ("wait"/"queue" are only internal mode names).
-SEND_KIND = {"wait": "one in flight: channel-send itself waits (PENDING) until DEST takes your previous one, then prints DELIVERED; start it and end the turn", "queue": "sends at once and prints DELIVERED; start it and end the turn"}
+SEND_KIND = {"wait": "one in flight: channel-send itself waits (PENDING) until DEST takes your previous one, then prints DELIVERED and exits; stay on that one call, then report sent", "queue": "prints DELIVERED and exits once the file is in DEST inbox; stay on that one call, then report sent"}
 RECEIVE_KIND = {"wait": "one in flight: their next one waits until you rm this one", "queue": "may queue: handle the oldest first"}
 ARROW = {"wait": "->", "queue": "-<"}
 
@@ -685,8 +685,8 @@ def emit_act(me, plan_path, nodes, verbs, edges):
     say(f"node {me}")
     say(f"1. Run: channel-arm {me}")
     say("2. FILE <path>: read it, do the verb, rm the file, stop.")
-    say(f"3. Send: start channel-send {me} DEST VERB BODYFILE in the background, say the send was started, and end the turn.")
-    say("   PENDING, DELIVERED, or a failure arrives as a later event. Do not wait for that event, and do not say the message was delivered until it does. After DELIVERED, rm any FILE you were answering. A reply arrives later as FILE.")
+    say(f"3. Send: run channel-send {me} DEST VERB BODYFILE as one call and wait for it to exit (do not poll).")
+    say("   When it returns, the message is sent (exit 0; last line DELIVERED: the file is in DEST inbox). Report that it was sent, then rm any FILE you were answering, and stop. A reply arrives later as FILE.")
     say("duties (from the plan; PING and PONG are allowed on every arrow as well):")
     for src, dst, mode, _label in edges:
         words = " ".join(verbs[(src, dst)])

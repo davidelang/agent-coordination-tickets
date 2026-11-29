@@ -279,10 +279,11 @@ same "named command plus its own flag" "$TMP/py-w" "$TMP/sh-same"
 # The header is the same for every agent. It names commands, not the plan, an inbox, or the tool.
 if grep -qx 'node coder' "$TMP/sh-w" \
   && grep -qx '1. Run: channel-arm coder' "$TMP/sh-w" \
-  && grep -qx '3. Send: start channel-send coder DEST VERB BODYFILE in the background, say the send was started, and end the turn.' "$TMP/sh-w" \
-  && grep -qx '   PENDING, DELIVERED, or a failure arrives as a later event. Do not wait for that event, and do not say the message was delivered until it does. After DELIVERED, rm any FILE you were answering. A reply arrives later as FILE.' "$TMP/sh-w" \
-  && grep -q 'start it and end the turn' "$TMP/sh-w" \
+  && grep -qx '3. Send: run channel-send coder DEST VERB BODYFILE as one call and wait for it to exit (do not poll).' "$TMP/sh-w" \
+  && grep -qx '   When it returns, the message is sent (exit 0; last line DELIVERED: the file is in DEST inbox). Report that it was sent, then rm any FILE you were answering, and stop. A reply arrives later as FILE.' "$TMP/sh-w" \
+  && grep -q 'stay on that one call, then report sent' "$TMP/sh-w" \
   && ! grep -q get_command_or_subagent_output "$TMP/sh-w" \
+  && ! grep -q 'end the turn' "$TMP/sh-w" \
   && grep -q '^  receive from planner (one in flight: ' "$TMP/sh-w" \
   && grep -q '^  send to planner ' "$TMP/sh-w" \
   && ! grep -qF "$EX" "$TMP/sh-w" \
@@ -1194,9 +1195,10 @@ for ag in grok cursor agy; do
   awk 'f; /^how to act:$/ { f=1 }' "$Z/hdr-$ag" > "$Z/hdr-$ag.act"
   if grep -qx 'node q' "$Z/hdr-$ag.act" \
     && grep -qx '1. Run: channel-arm q' "$Z/hdr-$ag.act" \
-    && grep -qx '3. Send: start channel-send q DEST VERB BODYFILE in the background, say the send was started, and end the turn.' "$Z/hdr-$ag.act" \
-    && grep -qx '   PENDING, DELIVERED, or a failure arrives as a later event. Do not wait for that event, and do not say the message was delivered until it does. After DELIVERED, rm any FILE you were answering. A reply arrives later as FILE.' "$Z/hdr-$ag.act" \
+    && grep -qx '3. Send: run channel-send q DEST VERB BODYFILE as one call and wait for it to exit (do not poll).' "$Z/hdr-$ag.act" \
+    && grep -qx '   When it returns, the message is sent (exit 0; last line DELIVERED: the file is in DEST inbox). Report that it was sent, then rm any FILE you were answering, and stop. A reply arrives later as FILE.' "$Z/hdr-$ag.act" \
     && ! grep -q get_command_or_subagent_output "$Z/hdr-$ag.act" \
+    && ! grep -q 'end the turn' "$Z/hdr-$ag.act" \
     && ! grep -qF "$Z/" "$Z/hdr-$ag.act" \
     && ! grep -q 'agent:' "$Z/hdr-$ag.act" \
     && ! grep -q 'cursor-channel-watch\|you lost the race\|NOT-RETRACTED' "$Z/hdr-$ag.act"; then

@@ -708,8 +708,8 @@ how to act:
 node $me
 1. Run: channel-arm $me
 2. FILE <path>: read it, do the verb, rm the file, stop.
-3. Send: channel-send $me DEST VERB BODYFILE
-   DELIVERED means the file is in DEST's inbox. Stop. Do not wait for a reply.
+3. Send: start channel-send $me DEST VERB BODYFILE in the background, say the send was started, and end the turn.
+   PENDING, DELIVERED, or a failure arrives as a later event. Do not wait for that event, and do not say the message was delivered until it does. After DELIVERED, rm any FILE you were answering. A reply arrives later as FILE.
 duties (from the plan; PING and PONG are allowed on every arrow as well):
 ACTEOF
   parsed | awk -F '\t' -v me="$me" '
@@ -717,7 +717,7 @@ $1=="E" { ec++; es[ec] = $2; ed[ec] = $3; emode[ec] = $4; next }
 $1=="V" { verb[$2 " " $3] = $4; next }
 END {
   # "wait"/"queue" are only internal mode names; say what they mean.
-  sk["wait"] = "one in flight: channel-send waits (PENDING) until DEST takes your previous one; DELIVERED ends your part"; sk["queue"] = "sends at once; DELIVERED ends your part"
+  sk["wait"] = "one in flight: channel-send itself waits (PENDING) until DEST takes your previous one, then prints DELIVERED; start it and end the turn"; sk["queue"] = "sends at once and prints DELIVERED; start it and end the turn"
   rk["wait"] = "one in flight: their next one waits until you rm this one"; rk["queue"] = "may queue: handle the oldest first"
   for (i = 1; i <= ec; i++) {
     if (es[i] == me) print "  send to " ed[i] " (" sk[emode[i]] "): " verb[es[i] " " ed[i]]

@@ -1117,8 +1117,8 @@ func emitAct(me string, p plan) {
 	say("node " + me)
 	say("1. Run: channel-arm " + me)
 	say("2. FILE <path>: read it, do the verb, rm the file, stop.")
-	say("3. Send: channel-send " + me + " DEST VERB BODYFILE")
-	say("   DELIVERED means the file is in DEST's inbox. Stop. Do not wait for a reply.")
+	say("3. Send: start channel-send " + me + " DEST VERB BODYFILE in the background, say the send was started, and end the turn.")
+	say("   PENDING, DELIVERED, or a failure arrives as a later event. Do not wait for that event, and do not say the message was delivered until it does. After DELIVERED, rm any FILE you were answering. A reply arrives later as FILE.")
 	say("duties (from the plan; PING and PONG are allowed on every arrow as well):")
 	for _, e := range p.edges {
 		words := strings.Join(p.verbs[e.src+"\x00"+e.dst], " ")
@@ -1133,7 +1133,7 @@ func emitAct(me string, p plan) {
 }
 
 // How the duties and arrows read in --whatineedtoknow ("wait"/"queue" are only internal mode names).
-var sendKind = map[string]string{"wait": "one in flight: channel-send waits (PENDING) until DEST takes your previous one; DELIVERED ends your part", "queue": "sends at once; DELIVERED ends your part"}
+var sendKind = map[string]string{"wait": "one in flight: channel-send itself waits (PENDING) until DEST takes your previous one, then prints DELIVERED; start it and end the turn", "queue": "sends at once and prints DELIVERED; start it and end the turn"}
 var receiveKind = map[string]string{"wait": "one in flight: their next one waits until you rm this one", "queue": "may queue: handle the oldest first"}
 var arrowMark = map[string]string{"wait": "->", "queue": "-<"}
 
